@@ -65,7 +65,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <div className="flex items-center gap-2.5 shrink-0">
           <img
-            src="/icon.svg"
+            src="./icon.svg"
             alt="FolioGrid logo"
             className="w-7 h-7 rounded-md shrink-0 shadow-xs"
           />

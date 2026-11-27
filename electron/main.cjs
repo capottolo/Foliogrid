@@ -32,6 +32,12 @@ function writeFallbackPrefs(data) {
   }
 }
 
+function resolveAppIconPath() {
+  const distIcon = path.join(__dirname, '..', 'dist', 'pwa-512x512.png');
+  if (fs.existsSync(distIcon)) return distIcon;
+  return path.join(__dirname, '..', 'public', 'pwa-512x512.png');
+}
+
 function createWindow() {
   const mainWindow = new BrowserWindow({
     width: 1440,
@@ -39,7 +45,8 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 680,
     title: 'FolioGrid',
-    icon: path.join(__dirname, '..', 'public', 'pwa-512x512.png'),
+    icon: resolveAppIconPath(),
+    autoHideMenuBar: true,
     backgroundColor: '#0f172a',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -48,6 +55,8 @@ function createWindow() {
       sandbox: true,
     },
   });
+
+  mainWindow.setMenuBarVisibility(false);
 
   const startUrl = process.env.ELECTRON_START_URL;
   if (startUrl) {

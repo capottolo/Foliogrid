@@ -1,6 +1,10 @@
 node_modules/
 build/
 dist/
+dist-electron/
+dev-dist/
+release/
+.playwright-cli/
 coverage/
 .DS_Store
 *.log

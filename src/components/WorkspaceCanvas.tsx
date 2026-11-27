@@ -1,0 +1,1511 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Crosshair,
+  FlipHorizontal2,
+  FlipVertical2,
+  ImagePlus,
+  Lock,
+  Maximize2,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Square,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type {
+  ImageAsset,
+  Page,
+  ProjectSettings,
+  SnapGuide,
+  TextLayer,
+  Tile,
+  TileImageTransform,
+  WatermarkConfig,
+} from '../types/tessera';
+import {
+  checkTileResolution,
+  computeTileImageDrawBox,
+  computeWatermarkRect,
+  getPaperDimensionsMm,
+  getSheetPixelDimensions,
+  isWatermarkVisibleOnPage,
+} from '../engine/paperMetrics';
+import { computeSafeArea, computeSmartGuides, reflowOnTileResize } from '../engine/layoutEngine';
+
+export type ZoomPreset = 'fit' | 0.5 | 1 | 2;
+const GHOST_OVERFLOW_PAD = 220;
+
+export function renderEditTileGhostCanvas(
+  ctx: CanvasRenderingContext2D,
+  params: {
+    tile: Tile;
+    img: HTMLImageElement;
+    sheetW: number;
+    sheetH: number;
+    effectiveZoom: number;
+    pad?: number;
+  }
+) {
+  const { tile, img, sheetW, sheetH, effectiveZoom, pad = GHOST_OVERFLOW_PAD } = params;
+  const canvasW = sheetW + pad * 2;
+  const canvasH = sheetH + pad * 2;
+  ctx.clearRect(0, 0, canvasW, canvasH);
+
+  const x = tile.x * sheetW;
+  const y = tile.y * sheetH;
+  const w = tile.w * sheetW;
+  const h = tile.h * sheetH;
+  const box = computeTileImageDrawBox(
+    x,
+    y,
+    w,
+    h,
+    img.naturalWidth,
+    img.naturalHeight,
+    tile.transform
+  );
+
+  const buildTileMaskPath = () => {
+    if (tile.shape === 'circle') {
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+      ctx.closePath();
+    } else {
+      const r = Math.max(0, Math.min(tile.style.cornerRadius * effectiveZoom, Math.min(w, h) / 2));
+      ctx.beginPath();
+      if (r <= 0) {
+        ctx.rect(x, y, w, h);
+      } else {
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + w - r, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+        ctx.lineTo(x + w, y + h - r);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+        ctx.lineTo(x + r, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+      }
+    }
+  };
+
+  const drawTransformedImage = () => {
+    ctx.translate(box.cx, box.cy);
+    ctx.rotate((tile.transform.rotation * Math.PI) / 180);
+    ctx.scale(
+      (tile.transform.flipH ? -1 : 1) * tile.transform.zoom,
+      (tile.transform.flipV ? -1 : 1) * tile.transform.zoom
+    );
+    ctx.drawImage(img, -box.rawW / 2, -box.rawH / 2, box.rawW, box.rawH);
+  };
+
+  ctx.save();
+  ctx.translate(pad, pad);
+
+  // 1. Draw the full uncropped image (zoom, pan, rotation, flip) at reduced opacity (0.35)
+  ctx.save();
+  ctx.globalAlpha = 0.35;
+  drawTransformedImage();
+  ctx.restore();
+
+  // 2. Draw the cropped image inside the tile mask (Corner Radius or Circle) at full opacity (1.0)
+  ctx.save();
+  buildTileMaskPath();
+  ctx.clip();
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(x - 2, y - 2, w + 4, h + 4);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1.0;
+  drawTransformedImage();
+  ctx.restore();
+
+  // Tile configured border (if any)
+  if (tile.style.borderWidth > 0) {
+    ctx.save();
+    buildTileMaskPath();
+    ctx.strokeStyle = tile.style.borderColor || '#ffffff';
+    ctx.lineWidth = tile.style.borderWidth * effectiveZoom;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Crisp perimeter outline distinguishing active crop boundary from translucent overflow
+  ctx.save();
+  buildTileMaskPath();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.strokeStyle = '#2563eb';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+interface WorkspaceCanvasProps {
+  page: Page;
+  settings: ProjectSettings;
+  assets: ImageAsset[];
+  selectedTileIds: string[];
+  selectedTextId: string | null;
+  editTileMode: boolean;
+  onSelectTiles: (ids: string[], append?: boolean) => void;
+  onSelectText: (id: string | null) => void;
+  onToggleEditTileMode: (active?: boolean) => void;
+  onUpdateTiles: (nextTiles: Tile[], commitHistory?: boolean) => void;
+  onSwapTiles: (sourceId: string, targetId: string) => void;
+  onUpdateTileTransform: (tileId: string, patch: Partial<TileImageTransform>, commitHistory?: boolean) => void;
+  onReplaceTilePhoto: (tileId: string) => void;
+  onApplyFitFillToAll: (fitMode: 'fill' | 'fit') => void;
+  onUpdateTextLayer: (id: string, patch: Partial<TextLayer>, commitHistory?: boolean) => void;
+  onUpdateWatermark: (patch: Partial<WatermarkConfig>, commitHistory?: boolean) => void;
+  onImportPhotos: () => void;
+  onDropFiles: (files: FileList) => void;
+}
+
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
+  page,
+  settings,
+  assets,
+  selectedTileIds,
+  selectedTextId,
+  editTileMode,
+  onSelectTiles,
+  onSelectText,
+  onToggleEditTileMode,
+  onUpdateTiles,
+  onSwapTiles,
+  onUpdateTileTransform,
+  onReplaceTilePhoto,
+  onApplyFitFillToAll,
+  onUpdateTextLayer,
+  onUpdateWatermark,
+  onImportPhotos,
+  onDropFiles,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [containerSize, setContainerSize] = useState({ w: 960, h: 640 });
+  const [zoomMode, setZoomMode] = useState<ZoomPreset>('fit');
+  const [customZoom, setCustomZoom] = useState<number>(1);
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [spacePressed, setSpacePressed] = useState(false);
+  const [isPanningSheet, setIsPanningSheet] = useState(false);
+  const [smartGuides, setSmartGuides] = useState<SnapGuide[]>([]);
+  const [swapTargetId, setSwapTargetId] = useState<string | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [isFileDragOver, setIsFileDragOver] = useState(false);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const touchPanRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => setContainerSize({ w: el.clientWidth, h: el.clientHeight });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Spacebar pan key listener
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
+        e.preventDefault();
+        setSpacePressed(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpacePressed(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, []);
+
+  const dimsMm = getPaperDimensionsMm(
+    settings.paperFormat,
+    settings.orientation,
+    settings.customSize,
+    settings.dpi
+  );
+  const pxDims = getSheetPixelDimensions(
+    settings.paperFormat,
+    settings.orientation,
+    settings.dpi,
+    settings.bleedMm,
+    settings.customSize
+  );
+
+  // Logical reference sheet pixel size at 72 DPI for display 100% scale
+  const base72 = useMemo(
+    () =>
+      getSheetPixelDimensions(
+        settings.paperFormat,
+        settings.orientation,
+        72,
+        0,
+        settings.customSize
+      ),
+    [settings.paperFormat, settings.orientation, settings.customSize]
+  );
+
+  const fitZoom = useMemo(() => {
+    const availW = Math.max(200, containerSize.w - 80);
+    const availH = Math.max(200, containerSize.h - 100);
+    return Math.min(availW / base72.trimWidthPx, availH / base72.trimHeightPx, 1.5);
+  }, [containerSize, base72]);
+
+  const effectiveZoom = zoomMode === 'fit' ? fitZoom : customZoom;
+  const sheetW = Math.round(base72.trimWidthPx * effectiveZoom);
+  const sheetH = Math.round(base72.trimHeightPx * effectiveZoom);
+  const bleedPxDisplay = (settings.bleedMm / dimsMm.widthMm) * sheetW;
+
+  const assetsMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
+  const safeArea = useMemo(
+    () =>
+      computeSafeArea(
+        settings.paperFormat,
+        settings.orientation,
+        settings.margins,
+        settings.customSize,
+        settings.dpi
+      ),
+    [settings.paperFormat, settings.orientation, settings.margins, settings.customSize, settings.dpi]
+  );
+
+  const activeEditTile = useMemo(
+    () =>
+      editTileMode && selectedTileIds.length === 1
+        ? page.tiles.find((t) => t.id === selectedTileIds[0]) || null
+        : null,
+    [editTileMode, selectedTileIds, page.tiles]
+  );
+
+  const activeEditAsset = useMemo(
+    () => (activeEditTile?.imageId ? assetsMap.get(activeEditTile.imageId) || null : null),
+    [activeEditTile, assetsMap]
+  );
+
+  const editGhostCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [loadedEditImage, setLoadedEditImage] = useState<{
+    src: string;
+    img: HTMLImageElement;
+  } | null>(null);
+
+  useEffect(() => {
+    const src = activeEditAsset?.src;
+    if (!activeEditTile || !src) {
+      setLoadedEditImage(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (!cancelled) setLoadedEditImage({ src, img });
+    };
+    img.src = src;
+    if (img.complete && img.naturalWidth > 0) {
+      setLoadedEditImage({ src, img });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEditTile?.id, activeEditAsset?.src]);
+
+  useEffect(() => {
+    const canvas = editGhostCanvasRef.current;
+    if (!canvas || !activeEditTile || !activeEditAsset?.src) return;
+    if (!loadedEditImage || loadedEditImage.src !== activeEditAsset.src) return;
+    if (!loadedEditImage.img.complete || loadedEditImage.img.naturalWidth <= 0) return;
+
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const cssW = sheetW + GHOST_OVERFLOW_PAD * 2;
+    const cssH = sheetH + GHOST_OVERFLOW_PAD * 2;
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderEditTileGhostCanvas(ctx, {
+      tile: activeEditTile,
+      img: loadedEditImage.img,
+      sheetW,
+      sheetH,
+      effectiveZoom,
+      pad: GHOST_OVERFLOW_PAD,
+    });
+  }, [activeEditTile, activeEditAsset?.src, loadedEditImage, sheetW, sheetH, effectiveZoom]);
+
+  const selectZoomPreset = (preset: ZoomPreset) => {
+    setZoomMode(preset);
+    if (preset === 'fit') {
+      setPanOffset({ x: 0, y: 0 });
+    } else {
+      setCustomZoom(preset);
+    }
+  };
+
+  // Sheet Pan (Space + Drag) OR Marquee Rectangle Selection (Click & Drag on empty stage/sheet)
+  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (spacePressed || e.button === 1) {
+      e.preventDefault();
+      setIsPanningSheet(true);
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origin = { ...panOffset };
+
+      const onMove = (ev: MouseEvent) => {
+        setPanOffset({
+          x: origin.x + (ev.clientX - startX),
+          y: origin.y + (ev.clientY - startY),
+        });
+      };
+      const onUp = () => {
+        setIsPanningSheet(false);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    const targetEl = e.target as HTMLElement;
+    const blocked = targetEl.closest(
+      '[data-tile-item], [data-text-item], [data-watermark-item], button, input, select, textarea, [role="toolbar"]'
+    );
+    if (blocked) return;
+
+    const stageEl = containerRef.current;
+    if (!stageEl) return;
+    const stageBounds = stageEl.getBoundingClientRect();
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const additive = e.shiftKey;
+    let didDrag = false;
+    let finalClientBox = { left: startClientX, top: startClientY, right: startClientX, bottom: startClientY };
+
+    const onMove = (ev: MouseEvent) => {
+      const dist = Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY);
+      if (dist >= 4) didDrag = true;
+      if (!didDrag) return;
+
+      const left = Math.min(startClientX, ev.clientX);
+      const top = Math.min(startClientY, ev.clientY);
+      const right = Math.max(startClientX, ev.clientX);
+      const bottom = Math.max(startClientY, ev.clientY);
+      finalClientBox = { left, top, right, bottom };
+
+      setMarqueeRect({
+        left: left - stageBounds.left,
+        top: top - stageBounds.top,
+        width: right - left,
+        height: bottom - top,
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setMarqueeRect(null);
+
+      if (!didDrag) {
+        if (!additive) {
+          onSelectTiles([]);
+        }
+        onSelectText(null);
+        setEditingTextId(null);
+        return;
+      }
+
+      const sheetEl = document.getElementById('foliogrid-sheet-surface');
+      if (!sheetEl) return;
+      const sheetRect = sheetEl.getBoundingClientRect();
+      const hitIds = page.tiles
+        .filter((tile) => {
+          const tileLeft = sheetRect.left + tile.x * sheetRect.width;
+          const tileTop = sheetRect.top + tile.y * sheetRect.height;
+          const tileRight = tileLeft + tile.w * sheetRect.width;
+          const tileBottom = tileTop + tile.h * sheetRect.height;
+          return (
+            tileRight >= finalClientBox.left &&
+            tileLeft <= finalClientBox.right &&
+            tileBottom >= finalClientBox.top &&
+            tileTop <= finalClientBox.bottom
+          );
+        })
+        .map((t) => t.id);
+
+      onSelectText(null);
+      setEditingTextId(null);
+      if (additive) {
+        onSelectTiles(hitIds, true);
+      } else {
+        onSelectTiles(hitIds, false);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Two-finger touch pan on workspace
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      touchPanRef.current = { x: cx - panOffset.x, y: cy - panOffset.y };
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && touchPanRef.current) {
+      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      setPanOffset({
+        x: cx - touchPanRef.current.x,
+        y: cy - touchPanRef.current.y,
+      });
+    }
+  };
+
+  const handleTouchEnd = () => {
+    touchPanRef.current = null;
+  };
+
+  // Background CSS style for sheet preview
+  const sheetBgStyle = useMemo<React.CSSProperties>(() => {
+    const bg = settings.background;
+    if (bg.type === 'transparent') return {};
+    if (bg.type === 'solid') return { background: bg.solidColor || '#ffffff' };
+    const stops = bg.gradientStops.length >= 2 ? bg.gradientStops.join(', ') : '#f8fafc, #cbd5e1';
+    if (bg.gradientKind === 'radial') {
+      return { background: `radial-gradient(circle, ${stops})` };
+    }
+    return { background: `linear-gradient(${bg.gradientAngle}deg, ${stops})` };
+  }, [settings.background]);
+
+  // Tile mouse interactions (Drag to Swap OR Edit Tile Pan)
+  const handleTileMouseDown = (e: React.MouseEvent, tile: Tile) => {
+    if (spacePressed || e.button === 1) return;
+    e.stopPropagation();
+
+    const append = e.shiftKey;
+    if (!selectedTileIds.includes(tile.id) || append) {
+      onSelectTiles([tile.id], append);
+    }
+    onSelectText(null);
+    setEditingTextId(null);
+
+    if (editTileMode && selectedTileIds.includes(tile.id) && selectedTileIds.length === 1) {
+      // Pan image inside tile mask
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origPanX = tile.transform.panX;
+      const origPanY = tile.transform.panY;
+      const tilePxW = Math.max(20, tile.w * sheetW);
+      const tilePxH = Math.max(20, tile.h * sheetH);
+
+      const onMove = (ev: MouseEvent) => {
+        const dx = ((ev.clientX - startX) / tilePxW) * 2;
+        const dy = ((ev.clientY - startY) / tilePxH) * 2;
+        onUpdateTileTransform(
+          tile.id,
+          {
+            panX: Math.max(-1.5, Math.min(1.5, origPanX + dx)),
+            panY: Math.max(-1.5, Math.min(1.5, origPanY + dy)),
+          },
+          false
+        );
+      };
+      const onUp = () => {
+        onUpdateTileTransform(tile.id, {}, true);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return;
+    }
+
+    if (tile.lockPosition) return;
+
+    // Drag to swap with another tile
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let currentTarget: string | null = null;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 6) {
+        moved = true;
+      }
+      if (!moved) return;
+
+      const sheetEl = document.getElementById('foliogrid-sheet-surface');
+      if (!sheetEl) return;
+      const rect = sheetEl.getBoundingClientRect();
+      const nx = (ev.clientX - rect.left) / rect.width;
+      const ny = (ev.clientY - rect.top) / rect.height;
+
+      const hit = page.tiles.find(
+        (cand) =>
+          cand.id !== tile.id &&
+          !cand.lockPosition &&
+          nx >= cand.x &&
+          nx <= cand.x + cand.w &&
+          ny >= cand.y &&
+          ny <= cand.y + cand.h
+      );
+      currentTarget = hit ? hit.id : null;
+      setSwapTargetId(currentTarget);
+
+      // Show smart guides relative to dragged pointer
+      const { guides } = computeSmartGuides({
+        activeId: tile.id,
+        bounds: { x: nx - tile.w / 2, y: ny - tile.h / 2, w: tile.w, h: tile.h },
+        tiles: page.tiles,
+        textLayers: page.textLayers,
+        safeArea,
+      });
+      setSmartGuides(guides);
+    };
+
+    const onUp = () => {
+      if (currentTarget) {
+        onSwapTiles(tile.id, currentTarget);
+      }
+      setSwapTargetId(null);
+      setSmartGuides([]);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Resize handle drag with Lock Aspect Ratio + Reflow + Smart Guides
+  const handleTileResizeStart = (e: React.MouseEvent, tile: Tile, handle: ResizeHandle) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (tile.lockPosition) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const orig = { x: tile.x, y: tile.y, w: tile.w, h: tile.h };
+    const origPhysRatio = (orig.w * sheetW) / Math.max(1, orig.h * sheetH);
+    let latestTiles = page.tiles;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = (ev.clientX - startX) / sheetW;
+      const dy = (ev.clientY - startY) / sheetH;
+
+      let nx = orig.x;
+      let ny = orig.y;
+      let nw = orig.w;
+      let nh = orig.h;
+
+      if (handle.includes('e')) nw = Math.max(0.06, orig.w + dx);
+      if (handle.includes('s')) nh = Math.max(0.06, orig.h + dy);
+      if (handle.includes('w')) {
+        const nextW = Math.max(0.06, orig.w - dx);
+        nx = orig.x + (orig.w - nextW);
+        nw = nextW;
+      }
+      if (handle.includes('n')) {
+        const nextH = Math.max(0.06, orig.h - dy);
+        ny = orig.y + (orig.h - nextH);
+        nh = nextH;
+      }
+
+      if (tile.lockAspectRatio) {
+        if (handle === 'n' || handle === 's') {
+          nw = ((nh * sheetH) * origPhysRatio) / sheetW;
+        } else {
+          nh = ((nw * sheetW) / origPhysRatio) / sheetH;
+        }
+      }
+
+      const { snapped, guides } = computeSmartGuides({
+        activeId: tile.id,
+        bounds: { x: nx, y: ny, w: nw, h: nh },
+        tiles: page.tiles,
+        textLayers: page.textLayers,
+        safeArea,
+      });
+      setSmartGuides(guides);
+
+      latestTiles = reflowOnTileResize(
+        page.tiles,
+        tile.id,
+        { x: snapped.x, y: snapped.y, w: nw, h: nh },
+        safeArea.gapX,
+        safeArea.gapY
+      );
+      onUpdateTiles(latestTiles, false);
+    };
+
+    const onUp = () => {
+      setSmartGuides([]);
+      onUpdateTiles(latestTiles, true);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Text box drag & resize
+  const handleTextMouseDown = (e: React.MouseEvent, layer: TextLayer) => {
+    if (spacePressed || editingTextId === layer.id) return;
+    e.stopPropagation();
+    onSelectText(layer.id);
+    onSelectTiles([]);
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = layer.x;
+    const origY = layer.y;
+    let latestPatch: Partial<TextLayer> = {};
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = (ev.clientX - startX) / sheetW;
+      const dy = (ev.clientY - startY) / sheetH;
+      const rawX = Math.max(0, Math.min(1 - layer.w, origX + dx));
+      const rawY = Math.max(0, Math.min(1 - layer.h, origY + dy));
+
+      const { snapped, guides } = computeSmartGuides({
+        activeId: layer.id,
+        bounds: { x: rawX, y: rawY, w: layer.w, h: layer.h },
+        tiles: page.tiles,
+        textLayers: page.textLayers,
+        safeArea,
+      });
+      setSmartGuides(guides);
+      latestPatch = { x: snapped.x, y: snapped.y };
+      onUpdateTextLayer(layer.id, latestPatch, false);
+    };
+
+    const onUp = () => {
+      setSmartGuides([]);
+      onUpdateTextLayer(layer.id, latestPatch, true);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleTextResizeStart = (e: React.MouseEvent, layer: TextLayer) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = layer.w;
+    const origH = layer.h;
+    let latestPatch: Partial<TextLayer> = {};
+
+    const onMove = (ev: MouseEvent) => {
+      const dw = (ev.clientX - startX) / sheetW;
+      const dh = (ev.clientY - startY) / sheetH;
+      latestPatch = {
+        w: Math.max(0.08, Math.min(1 - layer.x, origW + dw)),
+        h: Math.max(0.04, Math.min(1 - layer.y, origH + dh)),
+      };
+      onUpdateTextLayer(layer.id, latestPatch, false);
+    };
+    const onUp = () => {
+      onUpdateTextLayer(layer.id, latestPatch, true);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Watermark free drag on sheet
+  const handleWatermarkMouseDown = (e: React.MouseEvent) => {
+    if (spacePressed || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const currentRect = computeWatermarkRect(settings.watermark, sheetW, sheetH);
+    const startCenterX = currentRect.x + currentRect.w / 2;
+    const startCenterY = currentRect.y + currentRect.h / 2;
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    let latestNorm = {
+      x: startCenterX / Math.max(1, sheetW),
+      y: startCenterY / Math.max(1, sheetH),
+    };
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startClientX;
+      const dy = ev.clientY - startClientY;
+      if (Math.hypot(dx, dy) >= 2) moved = true;
+      const halfW = currentRect.w / 2;
+      const halfH = currentRect.h / 2;
+      const clampedCX = Math.max(halfW, Math.min(sheetW - halfW, startCenterX + dx));
+      const clampedCY = Math.max(halfH, Math.min(sheetH - halfH, startCenterY + dy));
+      latestNorm = {
+        x: clampedCX / Math.max(1, sheetW),
+        y: clampedCY / Math.max(1, sheetH),
+      };
+      onUpdateWatermark({ position: 'custom', x: latestNorm.x, y: latestNorm.y }, false);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (moved) {
+        onUpdateWatermark({ position: 'custom', x: latestNorm.x, y: latestNorm.y }, true);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const renderTextLayer = useCallback(
+    (layer: TextLayer) => {
+      const isSelected = selectedTextId === layer.id;
+      const isEditing = editingTextId === layer.id;
+      const scaledFontSize = Math.max(8, layer.fontSize * effectiveZoom);
+
+      return (
+        <div
+          key={layer.id}
+          data-text-item="true"
+          onMouseDown={(e) => handleTextMouseDown(e, layer)}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setEditingTextId(layer.id);
+          }}
+          style={{
+            left: `${layer.x * 100}%`,
+            top: `${layer.y * 100}%`,
+            width: `${layer.w * 100}%`,
+            height: `${layer.h * 100}%`,
+            zIndex: layer.zOrder === 'above-tiles' ? 30 : 5,
+            backgroundColor: layer.hasBackground ? layer.backgroundColor : 'transparent',
+            borderRadius: layer.hasBackground ? `${6 * effectiveZoom}px` : undefined,
+          }}
+          className={`absolute flex items-center px-2 cursor-move select-none ${
+            isSelected ? 'ring-2 ring-blue-500 ring-offset-1' : 'hover:ring-1 hover:ring-blue-400/60'
+          }`}
+        >
+          {isEditing ? (
+            <textarea
+              autoFocus
+              value={layer.text}
+              onChange={(e) => onUpdateTextLayer(layer.id, { text: e.target.value }, false)}
+              onBlur={() => setEditingTextId(null)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setEditingTextId(null);
+              }}
+              style={{
+                fontFamily: `"${layer.fontFamily}", sans-serif`,
+                fontSize: `${scaledFontSize}px`,
+                color: layer.color,
+                fontWeight: layer.bold ? 700 : 400,
+                fontStyle: layer.italic ? 'italic' : 'normal',
+                textAlign: layer.align,
+              }}
+              className="w-full h-full bg-transparent resize-none focus:outline-none leading-tight"
+            />
+          ) : (
+            <div
+              style={{
+                fontFamily: `"${layer.fontFamily}", sans-serif`,
+                fontSize: `${scaledFontSize}px`,
+                color: layer.color,
+                fontWeight: layer.bold ? 700 : 400,
+                fontStyle: layer.italic ? 'italic' : 'normal',
+                textAlign: layer.align,
+              }}
+              className="w-full whitespace-pre-wrap break-words leading-tight pointer-events-none"
+            >
+              {layer.text}
+            </div>
+          )}
+
+          {isSelected && !isEditing && (
+            <button
+              type="button"
+              aria-label="Resize text box"
+              onMouseDown={(e) => handleTextResizeStart(e, layer)}
+              className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 rounded-sm bg-blue-600 border-2 border-white shadow cursor-nwse-resize"
+            />
+          )}
+        </div>
+      );
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedTextId, editingTextId, effectiveZoom, sheetW, sheetH, page.tiles, page.textLayers]
+  );
+
+  return (
+    <main
+      ref={containerRef}
+      data-testid="workspace-canvas"
+      onMouseDown={handleStageMouseDown}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsFileDragOver(true);
+      }}
+      onDragLeave={() => setIsFileDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsFileDragOver(false);
+        if (e.dataTransfer.files?.length) {
+          onDropFiles(e.dataTransfer.files);
+        }
+      }}
+      className={`relative flex-1 overflow-hidden bg-slate-100 dark:bg-slate-950 flex items-center justify-center ${
+        spacePressed || isPanningSheet ? 'cursor-grab active:cursor-grabbing' : ''
+      }`}
+    >
+      {/* Responsive Top Workspace Bar (Sheet Readout + Zoom Toolbar) */}
+      <div className="absolute top-2.5 inset-x-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+        <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 shadow-sm pointer-events-auto">
+          <span className="font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+            {settings.paperFormat === 'Custom' && settings.customSize
+              ? `Custom (${settings.customSize.width}×${settings.customSize.height} ${settings.customSize.unit})`
+              : `${settings.paperFormat} ${settings.orientation === 'portrait' ? 'Portrait' : 'Landscape'}`}
+          </span>
+          <span className="hidden sm:inline" aria-hidden="true">·</span>
+          <span className="hidden sm:inline font-mono-tabular whitespace-nowrap">
+            {pxDims.trimWidthPx}×{pxDims.trimHeightPx}px @ {settings.dpi} DPI
+          </span>
+          {settings.bleedMm > 0 && (
+            <>
+              <span className="hidden md:inline" aria-hidden="true">·</span>
+              <span className="hidden md:inline whitespace-nowrap">+{settings.bleedMm}mm Bleed</span>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 p-1 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-sm pointer-events-auto ml-auto">
+          {(
+            [
+              { id: 'fit', label: 'Fit' },
+              { id: 0.5, label: '50%' },
+              { id: 1, label: '100%' },
+              { id: 2, label: '200%' },
+            ] as Array<{ id: ZoomPreset; label: string }>
+          ).map((z) => (
+            <button
+              key={String(z.id)}
+              type="button"
+              onClick={() => selectZoomPreset(z.id)}
+              className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
+                zoomMode === z.id
+                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {z.label}
+            </button>
+          ))}
+          <span className="px-1.5 text-[11px] font-mono-tabular text-slate-500 dark:text-slate-400">
+            {Math.round(effectiveZoom * 100)}%
+          </span>
+        </div>
+      </div>
+
+      {/* Contextual Floating Edit Tile Bar */}
+      {activeEditTile && (
+        <div
+          role="toolbar"
+          aria-label="Edit Tile Controls"
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-24px)] flex flex-wrap items-center justify-center gap-2 px-3 py-2 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-xl backdrop-blur"
+        >
+          <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 pr-1">
+            Edit Tile
+          </span>
+
+          {/* Pan Nudge Arrows */}
+          <div className="flex items-center gap-0.5 border-r border-slate-200 dark:border-slate-700 pr-2">
+            <button
+              type="button"
+              aria-label="Pan left"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  panX: Math.max(-1.5, activeEditTile.transform.panX - 0.1),
+                })
+              }
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan up"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  panY: Math.max(-1.5, activeEditTile.transform.panY - 0.1),
+                })
+              }
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <ArrowUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan down"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  panY: Math.min(1.5, activeEditTile.transform.panY + 0.1),
+                })
+              }
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <ArrowDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Pan right"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  panX: Math.min(1.5, activeEditTile.transform.panX + 0.1),
+                })
+              }
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Image Zoom 0-200% */}
+          <div className="flex items-center gap-1.5 border-r border-slate-200 dark:border-slate-700 pr-2">
+            <ZoomOut className="w-3.5 h-3.5 text-slate-400" />
+            <input
+              type="range"
+              aria-label="Tile image zoom"
+              min={10}
+              max={200}
+              value={Math.round(activeEditTile.transform.zoom * 100)}
+              onChange={(e) =>
+                onUpdateTileTransform(
+                  activeEditTile.id,
+                  { zoom: Number(e.target.value) / 100 },
+                  false
+                )
+              }
+              onMouseUp={() => onUpdateTileTransform(activeEditTile.id, {}, true)}
+              className="w-24 accent-blue-600"
+            />
+            <ZoomIn className="w-3.5 h-3.5 text-slate-400" />
+            <span className="w-9 text-[11px] font-mono-tabular text-slate-600 dark:text-slate-300">
+              {Math.round(activeEditTile.transform.zoom * 100)}%
+            </span>
+          </div>
+
+          {/* Rotate & Flip */}
+          <div className="flex items-center gap-1 border-r border-slate-200 dark:border-slate-700 pr-2">
+            <button
+              type="button"
+              title="Rotate 90° CCW"
+              aria-label="Rotate 90 degrees counter-clockwise"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  rotation: (((activeEditTile.transform.rotation + 270) % 360) as 0 | 90 | 180 | 270),
+                })
+              }
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Rotate 90° CW"
+              aria-label="Rotate 90 degrees clockwise"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  rotation: (((activeEditTile.transform.rotation + 90) % 360) as 0 | 90 | 180 | 270),
+                })
+              }
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Flip Horizontal"
+              aria-label="Flip Horizontal"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  flipH: !activeEditTile.transform.flipH,
+                })
+              }
+              className={`p-1.5 rounded ${
+                activeEditTile.transform.flipH
+                  ? 'bg-blue-100 dark:bg-blue-900/50 text-blue-600'
+                  : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <FlipHorizontal2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Flip Vertical"
+              aria-label="Flip Vertical"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  flipV: !activeEditTile.transform.flipV,
+                })
+              }
+              className={`p-1.5 rounded ${
+                activeEditTile.transform.flipV
+                  ? 'bg-blue-100 dark:bg-blue-900/50 text-blue-600'
+                  : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <FlipVertical2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Center / Fit-Fill / Replace / Apply All */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              title="Center Image"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, { panX: 0, panY: 0 })
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <Crosshair className="w-3 h-3" />
+              <span>Center</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  fitMode: activeEditTile.transform.fitMode === 'fill' ? 'fit' : 'fill',
+                })
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              {activeEditTile.transform.fitMode === 'fill' ? (
+                <>
+                  <Maximize2 className="w-3 h-3" />
+                  <span>Fill</span>
+                </>
+              ) : (
+                <>
+                  <Square className="w-3 h-3" />
+                  <span>Fit</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onReplaceTilePhoto(activeEditTile.id)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Replace Photo</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onApplyFitFillToAll(activeEditTile.transform.fitMode)}
+              className="px-2 py-1 rounded bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-medium hover:opacity-90"
+            >
+              Apply to All
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onToggleEditTileMode(false)}
+              className="px-2 py-1 rounded text-[11px] font-medium text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Drag-and-drop photo overlay */}
+      {isFileDragOver && (
+        <div className="absolute inset-4 z-40 rounded-xl border-2 border-dashed border-blue-500 bg-blue-500/10 backdrop-blur-xs flex items-center justify-center pointer-events-none">
+          <div className="rounded-lg bg-white dark:bg-slate-900 px-5 py-3 shadow-lg text-sm font-semibold text-blue-600 dark:text-blue-400">
+            Drop images to add to FolioGrid
+          </div>
+        </div>
+      )}
+
+      {/* Centered Panned & Zoomed Sheet Container */}
+      <div
+        style={{
+          transform: `translate(${panOffset.x}px, ${panOffset.y}px)`,
+        }}
+        className="relative flex items-center justify-center"
+      >
+        {/* Optional Bleed Frame around Trim Sheet */}
+        <div
+          style={{
+            padding: `${bleedPxDisplay}px`,
+          }}
+          className="relative"
+        >
+          {settings.bleedMm > 0 && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 border border-dashed border-rose-400/70 pointer-events-none"
+            />
+          )}
+
+          {/* Crop Marks Preview */}
+          {settings.cropMarks && (
+            <div aria-hidden="true" className="pointer-events-none">
+              <span className="absolute top-0 left-0 w-3 h-px bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute top-0 left-0 w-px h-3 bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute top-0 right-0 w-3 h-px bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute top-0 right-0 w-px h-3 bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute bottom-0 left-0 w-3 h-px bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute bottom-0 left-0 w-px h-3 bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute bottom-0 right-0 w-3 h-px bg-slate-900 dark:bg-slate-200" />
+              <span className="absolute bottom-0 right-0 w-px h-3 bg-slate-900 dark:bg-slate-200" />
+            </div>
+          )}
+
+          {/* Printable Trim Sheet Surface */}
+          <div
+            id="foliogrid-sheet-surface"
+            data-testid="sheet-surface"
+            style={{
+              width: `${sheetW}px`,
+              height: `${sheetH}px`,
+              ...sheetBgStyle,
+            }}
+            className={`relative shadow-2xl border border-slate-200/80 dark:border-slate-800 overflow-hidden ${
+              settings.background.type === 'transparent' ? 'checkerboard-bg' : ''
+            }`}
+          >
+            {/* Empty Page State */}
+            {page.tiles.length === 0 && page.textLayers.length === 0 && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3 pointer-events-none">
+                <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                  This page has no photos yet.
+                </p>
+                <button
+                  type="button"
+                  onClick={onImportPhotos}
+                  className="pointer-events-auto inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors"
+                >
+                  <ImagePlus className="w-4 h-4" />
+                  <span>Import Photos</span>
+                </button>
+              </div>
+            )}
+
+            {/* Behind-Tiles Text Layers */}
+            {page.textLayers.filter((l) => l.zOrder === 'behind-tiles').map(renderTextLayer)}
+
+            {/* Tiles */}
+            {page.tiles.map((tile) => {
+              const asset = tile.imageId ? assetsMap.get(tile.imageId) : undefined;
+              const isSelected = selectedTileIds.includes(tile.id);
+              const isSwapHover = swapTargetId === tile.id;
+              const lowRes = checkTileResolution(
+                tile,
+                asset,
+                settings.paperFormat,
+                settings.orientation,
+                settings.dpi,
+                settings.customSize
+              );
+
+              const borderPx = tile.style.borderWidth * effectiveZoom;
+              const radiusPx = tile.shape === 'circle' ? 99999 : tile.style.cornerRadius * effectiveZoom;
+              const imgFitClass =
+                tile.transform.fitMode === 'fill' ? 'object-cover' : 'object-contain';
+
+              return (
+                <div
+                  key={tile.id}
+                  data-tile-item="true"
+                  data-testid={`tile-${tile.id}`}
+                  onMouseDown={(e) => handleTileMouseDown(e, tile)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onSelectTiles([tile.id]);
+                    onToggleEditTileMode(true);
+                  }}
+                  onWheel={(e) => {
+                    if (editTileMode && isSelected) {
+                      e.preventDefault();
+                      const delta = e.deltaY < 0 ? 0.08 : -0.08;
+                      onUpdateTileTransform(
+                        tile.id,
+                        { zoom: Math.max(0.1, Math.min(2.0, tile.transform.zoom + delta)) },
+                        true
+                      );
+                    }
+                  }}
+                  style={{
+                    left: `${tile.x * 100}%`,
+                    top: `${tile.y * 100}%`,
+                    width: `${tile.w * 100}%`,
+                    height: `${tile.h * 100}%`,
+                    borderRadius: `${radiusPx}px`,
+                    border: borderPx > 0 ? `${borderPx}px solid ${tile.style.borderColor}` : undefined,
+                    boxShadow: tile.style.shadow ? '0 10px 24px -6px rgba(15, 23, 42, 0.28)' : undefined,
+                    zIndex: isSelected ? 20 : 10,
+                  }}
+                  className={`group absolute overflow-hidden transition-shadow ${
+                    tile.lockPosition ? 'ring-2 ring-red-500 cursor-not-allowed' : 'cursor-pointer'
+                  } ${
+                    isSelected && !tile.lockPosition
+                      ? 'ring-2 ring-blue-600 ring-offset-1'
+                      : ''
+                  } ${isSwapHover ? 'ring-2 ring-emerald-500 scale-[1.01]' : ''}`}
+                >
+                  {asset?.src ? (
+                    asset.naturalWidth > 0 && asset.naturalHeight > 0 ? (() => {
+                      const tilePxW = tile.w * sheetW;
+                      const tilePxH = tile.h * sheetH;
+                      const box = computeTileImageDrawBox(
+                        0,
+                        0,
+                        tilePxW,
+                        tilePxH,
+                        asset.naturalWidth,
+                        asset.naturalHeight,
+                        tile.transform
+                      );
+                      return (
+                        <img
+                          src={asset.src}
+                          alt={asset.name}
+                          draggable={false}
+                          referrerPolicy="no-referrer"
+                          style={{
+                            position: 'absolute',
+                            left: '50%',
+                            top: '50%',
+                            width: `${box.rawW}px`,
+                            height: `${box.rawH}px`,
+                            maxWidth: 'none',
+                            maxHeight: 'none',
+                            transform: `translate(calc(-50% + ${tile.transform.panX * tilePxW * 0.5}px), calc(-50% + ${tile.transform.panY * tilePxH * 0.5}px)) rotate(${tile.transform.rotation}deg) scale(${
+                              (tile.transform.flipH ? -1 : 1) * tile.transform.zoom
+                            }, ${(tile.transform.flipV ? -1 : 1) * tile.transform.zoom})`,
+                          }}
+                          className="select-none pointer-events-none"
+                        />
+                      );
+                    })() : (
+                      <img
+                        src={asset.src}
+                        alt={asset.name}
+                        draggable={false}
+                        referrerPolicy="no-referrer"
+                        style={{
+                          transform: `translate(${tile.transform.panX * 50}%, ${tile.transform.panY * 50}%) rotate(${tile.transform.rotation}deg) scale(${
+                            (tile.transform.flipH ? -1 : 1) * tile.transform.zoom
+                          }, ${(tile.transform.flipV ? -1 : 1) * tile.transform.zoom})`,
+                        }}
+                        className={`w-full h-full ${imgFitClass} select-none pointer-events-none transition-transform duration-75`}
+                      />
+                    )
+                  ) : (
+                    <div className="w-full h-full bg-slate-200 dark:bg-slate-800 flex items-center justify-center text-[11px] text-slate-500">
+                      Empty Tile
+                    </div>
+                  )}
+
+                  {/* Lock Aspect Ratio Badge (top-right) */}
+                  {tile.lockAspectRatio && (
+                    <div
+                      title="Aspect Ratio Locked"
+                      className="absolute top-1.5 right-1.5 w-5 h-5 rounded bg-slate-900/80 text-white flex items-center justify-center pointer-events-none"
+                    >
+                      <Lock className="w-3 h-3" />
+                    </div>
+                  )}
+
+                  {/* Lock Position Indicator */}
+                  {tile.lockPosition && (
+                    <div
+                      title="Position Locked"
+                      className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-red-600 text-white text-[9px] font-semibold pointer-events-none"
+                    >
+                      Locked
+                    </div>
+                  )}
+
+                  {/* Low-Res Quality Warning (yellow triangle) */}
+                  {lowRes.isLowRes && (
+                    <div
+                      title={`Low resolution warning: upscaled ${lowRes.scaleFactor.toFixed(1)}x for ${settings.dpi} DPI`}
+                      className="absolute bottom-1.5 left-1.5 w-5 h-5 rounded bg-amber-500 text-slate-950 flex items-center justify-center shadow pointer-events-none"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                    </div>
+                  )}
+
+                  {/* Resize Handles on single-selected unlocked tile */}
+                  {isSelected && selectedTileIds.length === 1 && !tile.lockPosition && !editTileMode && (
+                    <>
+                      {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as ResizeHandle[]).map((h) => {
+                        const posClass =
+                          h === 'nw'
+                            ? 'top-0 left-0 cursor-nwse-resize'
+                            : h === 'n'
+                              ? 'top-0 left-1/2 -translate-x-1/2 cursor-ns-resize'
+                              : h === 'ne'
+                                ? 'top-0 right-0 cursor-nesw-resize'
+                                : h === 'e'
+                                  ? 'top-1/2 right-0 -translate-y-1/2 cursor-ew-resize'
+                                  : h === 'se'
+                                    ? 'bottom-0 right-0 cursor-nwse-resize'
+                                    : h === 's'
+                                      ? 'bottom-0 left-1/2 -translate-x-1/2 cursor-ns-resize'
+                                      : h === 'sw'
+                                        ? 'bottom-0 left-0 cursor-nesw-resize'
+                                        : 'top-1/2 left-0 -translate-y-1/2 cursor-ew-resize';
+                        return (
+                          <button
+                            key={h}
+                            type="button"
+                            aria-label={`Resize tile ${h}`}
+                            onMouseDown={(e) => handleTileResizeStart(e, tile, h)}
+                            className={`absolute ${posClass} w-2.5 h-2.5 bg-white border-2 border-blue-600 rounded-xs z-30 shadow-sm`}
+                          />
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Above-Tiles Text Layers */}
+            {page.textLayers.filter((l) => l.zOrder === 'above-tiles').map(renderTextLayer)}
+
+            {/* Draggable Watermark / Logo Overlay */}
+            {isWatermarkVisibleOnPage(settings.watermark, page.id) && (() => {
+              const wmRect = computeWatermarkRect(settings.watermark, sheetW, sheetH);
+              return (
+                <div
+                  data-watermark-item="true"
+                  data-testid="sheet-watermark"
+                  title="Drag to position watermark freely"
+                  onMouseDown={handleWatermarkMouseDown}
+                  style={{
+                    left: `${wmRect.x}px`,
+                    top: `${wmRect.y}px`,
+                    width: `${wmRect.w}px`,
+                    height: `${wmRect.h}px`,
+                    opacity: settings.watermark.opacityPercent / 100,
+                    zIndex: 35,
+                  }}
+                  className="absolute cursor-move select-none hover:ring-1 hover:ring-blue-500/80 rounded-xs"
+                >
+                  <img
+                    src={settings.watermark.imageSrc || undefined}
+                    alt="Watermark logo"
+                    draggable={false}
+                    className="w-full h-full object-contain pointer-events-none select-none"
+                  />
+                </div>
+              );
+            })()}
+
+            {/* Smart Guides Overlay */}
+            {smartGuides.map((g, idx) =>
+              g.axis === 'x' ? (
+                <div
+                  key={idx}
+                  aria-hidden="true"
+                  style={{ left: `${g.position * 100}%` }}
+                  className="absolute top-0 bottom-0 w-px bg-fuchsia-500 z-40 pointer-events-none"
+                />
+              ) : (
+                <div
+                  key={idx}
+                  aria-hidden="true"
+                  style={{ top: `${g.position * 100}%` }}
+                  className="absolute left-0 right-0 h-px bg-fuchsia-500 z-40 pointer-events-none"
+                />
+              )
+            )}
+          </div>
+
+          {/* Edit Tile Ghost Crop Overlay (uncropped photo at 0.35 alpha outside frame, 1.0 alpha inside mask) */}
+          {activeEditTile && activeEditAsset?.src && (
+            <canvas
+              ref={editGhostCanvasRef}
+              data-testid="edit-tile-ghost-canvas"
+              aria-hidden="true"
+              style={{
+                left: `${bleedPxDisplay - GHOST_OVERFLOW_PAD}px`,
+                top: `${bleedPxDisplay - GHOST_OVERFLOW_PAD}px`,
+                width: `${sheetW + GHOST_OVERFLOW_PAD * 2}px`,
+                height: `${sheetH + GHOST_OVERFLOW_PAD * 2}px`,
+                zIndex: 25,
+              }}
+              className="absolute pointer-events-none"
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Marquee Selection Rectangle */}
+      {marqueeRect && (
+        <div
+          aria-hidden="true"
+          data-testid="marquee-selection-box"
+          style={{
+            left: `${marqueeRect.left}px`,
+            top: `${marqueeRect.top}px`,
+            width: `${marqueeRect.width}px`,
+            height: `${marqueeRect.height}px`,
+          }}
+          className="absolute z-40 border border-blue-500 bg-blue-500/15 pointer-events-none rounded-xs"
+        />
+      )}
+    </main>
+  );
+};

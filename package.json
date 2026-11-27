@@ -13,8 +13,8 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test src/engine/engine.test.ts",
     "electron:dev": "ELECTRON_START_URL=http://localhost:3000 electron .",
-    "build:win": "vite build && electron-builder --win",
-    "build:mac": "vite build && electron-builder --mac",
+    "build:win": "vite build && electron-builder --win --publish never",
+    "build:mac": "vite build && electron-builder --mac --publish never",
     "cap:sync": "vite build && npx cap sync",
     "cap:android": "npx cap add android && npx cap sync android",
     "cap:ios": "npx cap add ios && npx cap sync ios"

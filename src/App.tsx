@@ -13,7 +13,7 @@ import {
   TileImageTransform,
   TileStyle,
 } from './types/tessera';
-import { createSeedAssets, loadImageFilesAsAssets } from './data/sampleAssets';
+import { loadImageFilesAsAssets } from './data/sampleAssets';
 import {
   createUuid,
   DEFAULT_TILE_TRANSFORM,
@@ -47,35 +47,14 @@ import { OfflineBanner } from './components/PWAInstallButton';
 
 function buildInitialDocument(defaults: AppDefaults): ProjectDocument {
   const settings = createSettingsFromDefaults(defaults);
-  const assets = createSeedAssets();
-  const photoIds = assets.map((a) => a.id);
   const layoutMode: LayoutMode = 'hierarchical-mosaic';
-  const tiles = generateLayoutTiles({
-    photoIds,
-    assets,
-    layoutMode,
-    paperFormat: settings.paperFormat,
-    orientation: settings.orientation,
-    margins: settings.margins,
-    defaultStyle: settings.defaultTileStyle,
-    customSize: settings.customSize,
-    dpi: settings.dpi,
-  });
-
-  const firstPage: Page = {
-    id: createUuid(),
-    name: 'Page 1',
-    layoutMode,
-    photoIds,
-    tiles,
-    textLayers: [],
-  };
+  const firstPage = createEmptyPage('Page 1', layoutMode);
 
   return {
     version: 1,
     name: 'Untitled Collage',
     settings,
-    assets,
+    assets: [],
     pages: [firstPage],
     activePageId: firstPage.id,
   };

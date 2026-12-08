@@ -14,7 +14,7 @@
     "test": "tsx --test src/engine/engine.test.ts",
     "electron:dev": "ELECTRON_START_URL=http://localhost:3000 electron .",
     "build:win": "vite build && electron-builder --win --publish never",
-    "build:mac": "vite build && electron-builder --mac --publish never",
+    "build:mac": "vite build && electron-builder --mac --arm64 --x64 --publish never",
     "cap:sync": "vite build && npx cap sync",
     "cap:android": "npx cap add android && npx cap sync android",
     "cap:ios": "npx cap add ios && npx cap sync ios"
@@ -22,6 +22,7 @@
   "build": {
     "appId": "com.foliogrid.app",
     "productName": "FolioGrid",
+    "npmRebuild": false,
     "directories": {
       "output": "dist-electron"
     },
@@ -45,13 +46,14 @@
       "target": [
         {
           "target": "dmg",
-          "arch": ["universal"]
+          "arch": ["arm64", "x64"]
         },
         {
           "target": "zip",
-          "arch": ["universal"]
+          "arch": ["arm64", "x64"]
         }
       ],
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
       "category": "public.app-category.photography",
       "icon": "public/pwa-512x512.png"
     },

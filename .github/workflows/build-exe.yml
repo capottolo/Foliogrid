@@ -61,17 +61,17 @@ jobs:
           npm run lint
           npm test
 
-      - name: Build Vite bundle & macOS .dmg / .zip (Universal)
+      - name: Build Vite bundle & macOS .dmg / .zip (arm64 + x64)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: |
           npm run build
-          npx electron-builder --mac --publish never
+          npx electron-builder --mac --arm64 --x64 --publish never
 
       - name: Upload macOS .dmg & .zip artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: FolioGrid-macOS-Universal
+          name: FolioGrid-macOS
           path: |
             dist-electron/*.dmg
             dist-electron/*.zip

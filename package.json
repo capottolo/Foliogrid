@@ -42,9 +42,21 @@
       "createStartMenuShortcut": true
     },
     "mac": {
-      "target": ["dmg", "zip"],
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["universal"]
+        },
+        {
+          "target": "zip",
+          "arch": ["universal"]
+        }
+      ],
       "category": "public.app-category.photography",
       "icon": "public/pwa-512x512.png"
+    },
+    "dmg": {
+      "title": "FolioGrid"
     }
   },
   "dependencies": {

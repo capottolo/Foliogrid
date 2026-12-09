@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppDefaults,
+  AppUpdateStatusEvent,
   ExportFormat,
   LayoutMode,
   Page,
@@ -15,11 +16,15 @@ import {
 } from './types/tessera';
 import { loadImageFilesAsAssets } from './data/sampleAssets';
 import {
+  adjustTilesForSpacing,
+  computeSafeArea,
   createUuid,
   DEFAULT_TILE_TRANSFORM,
   generateLayoutTiles,
   randomizeTileAssignments,
+  resolveTileStyle,
   swapTileContents,
+  syncLinkedTextLayers,
 } from './engine/layoutEngine';
 import {
   createEmptyPage,
@@ -32,12 +37,14 @@ import {
   serializeProject,
 } from './engine/projectManager';
 import { exportProject } from './engine/exportEngine';
+import { isNewerVersion, normalizeReleaseNotesText, resolveGitHubReleasesUrl } from './engine/updaterHelpers';
 import { useHistory } from './hooks/useHistory';
 import { TopBar } from './components/TopBar';
 import { LeftSidebar, SidebarTab } from './components/LeftSidebar';
 import { WorkspaceCanvas } from './components/WorkspaceCanvas';
 import { BottomFilmstrip } from './components/BottomFilmstrip';
 import {
+  CheckUpdatesModal,
   DistributePagesModal,
   ExportModal,
   SaveProjectModal,
@@ -80,11 +87,20 @@ export default function App() {
   const [selectedTileIds, setSelectedTileIds] = useState<string[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [editTileMode, setEditTileMode] = useState(false);
+  const [linkTargetMode, setLinkTargetMode] = useState(false);
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
   const [distributeOpen, setDistributeOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [updatesOpen, setUpdatesOpen] = useState(false);
+  const githubRepoSlug = typeof __GITHUB_REPO__ !== 'undefined' ? __GITHUB_REPO__ : '';
+  const buildAppVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatusEvent>(() => ({
+    status: 'idle',
+    currentVersion: buildAppVersion,
+    releasesUrl: resolveGitHubReleasesUrl(githubRepoSlug),
+  }));
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -99,12 +115,165 @@ export default function App() {
     }, 3200);
   }, []);
 
-  // Sync Electron defaults on mount if available
+  // Sync Electron defaults and auto-updater listener on mount if available
   useEffect(() => {
     loadDefaults().then((loaded) => {
       setDefaults(loaded);
       setTheme(loaded.theme);
     });
+
+    const updater = window.electronAPI?.updater;
+    if (!updater) return;
+
+    updater
+      .getInfo()
+      .then((info) => {
+        setUpdateStatus((prev) => ({
+          ...prev,
+          currentVersion: info.version || prev.currentVersion,
+          releasesUrl: info.releasesUrl || prev.releasesUrl,
+        }));
+      })
+      .catch(() => {});
+
+    const unsubscribe = updater.onStatus((payload) => {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        ...payload,
+        currentVersion: payload.currentVersion || prev.currentVersion,
+        releasesUrl: payload.releasesUrl || prev.releasesUrl,
+      }));
+      if (payload.status === 'available' || payload.status === 'downloaded') {
+        setUpdatesOpen(true);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  const handleCheckForUpdates = useCallback(async () => {
+    setUpdatesOpen(true);
+    const updater = window.electronAPI?.updater;
+    if (updater) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        status: 'checking',
+        message: undefined,
+      }));
+      try {
+        const result = await updater.checkForUpdates();
+        setUpdateStatus((prev) => ({
+          ...prev,
+          ...result,
+          status: result.status || prev.status,
+          currentVersion: result.currentVersion || prev.currentVersion,
+          releasesUrl: result.releasesUrl || prev.releasesUrl,
+        }));
+      } catch (err) {
+        setUpdateStatus((prev) => ({
+          ...prev,
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Unable to check for updates.',
+        }));
+      }
+      return;
+    }
+
+    if (!githubRepoSlug) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        status: 'up-to-date',
+        message:
+          'Automatic desktop updates run in the packaged app connected to GitHub Releases. You can also download new installers directly from GitHub Releases.',
+      }));
+      return;
+    }
+
+    setUpdateStatus((prev) => ({
+      ...prev,
+      status: 'checking',
+      message: undefined,
+    }));
+
+    try {
+      const response = await fetch(`https://api.github.com/repos/${githubRepoSlug}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!response.ok) {
+        throw new Error(
+          response.status === 404
+            ? 'No public GitHub Release found yet. If this repository is private, open GitHub Releases manually.'
+            : `GitHub Releases check failed (${response.status}).`
+        );
+      }
+      const data = (await response.json()) as {
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        html_url?: string;
+        published_at?: string;
+      };
+      const tag = data.tag_name || '';
+      const cleanVersion = tag.replace(/^v/i, '');
+      const current = updateStatus.currentVersion || buildAppVersion;
+      if (tag && isNewerVersion(tag, current)) {
+        setUpdateStatus((prev) => ({
+          ...prev,
+          status: 'available',
+          version: cleanVersion,
+          releaseName: data.name || tag,
+          releaseDate: data.published_at || '',
+          releaseNotes: normalizeReleaseNotesText(data.body),
+          releasesUrl: data.html_url || prev.releasesUrl,
+        }));
+      } else {
+        setUpdateStatus((prev) => ({
+          ...prev,
+          status: 'up-to-date',
+          version: cleanVersion || current,
+          releasesUrl: data.html_url || prev.releasesUrl,
+          message: 'You are running the latest published release.',
+        }));
+      }
+    } catch (err) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Unable to check GitHub Releases. Open the GitHub Releases page manually.',
+      }));
+    }
+  }, [githubRepoSlug, buildAppVersion, updateStatus.currentVersion]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    const updater = window.electronAPI?.updater;
+    if (!updater) return;
+    setUpdateStatus((prev) => ({
+      ...prev,
+      status: 'downloading',
+      percent: prev.percent ?? 0,
+      message: undefined,
+    }));
+    const res = await updater.downloadUpdate();
+    if (!res.ok) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        status: 'error',
+        message: res.message || 'Download failed. Use GitHub Releases to download manually.',
+      }));
+    }
+  }, []);
+
+  const handleRestartAndInstall = useCallback(async () => {
+    await window.electronAPI?.updater?.quitAndInstall();
+  }, []);
+
+  const handleOpenReleases = useCallback((url: string) => {
+    window.electronAPI?.openExternal?.(url);
   }, []);
 
   // Apply theme class to <html>
@@ -145,10 +314,8 @@ export default function App() {
   // Switch mosaic layout mode on active page
   const handleSelectLayout = useCallback(
     (mode: LayoutMode) => {
-      updateActivePage((page, currentDoc) => ({
-        ...page,
-        layoutMode: mode,
-        tiles: generateLayoutTiles({
+      updateActivePage((page, currentDoc) => {
+        const nextTiles = generateLayoutTiles({
           photoIds: page.photoIds,
           assets: currentDoc.assets,
           layoutMode: mode,
@@ -159,8 +326,14 @@ export default function App() {
           existingTiles: page.tiles,
           customSize: currentDoc.settings.customSize,
           dpi: currentDoc.settings.dpi,
-        }),
-      }));
+        });
+        return {
+          ...page,
+          layoutMode: mode,
+          tiles: nextTiles,
+          textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
+        };
+      });
     },
     [updateActivePage]
   );
@@ -183,32 +356,60 @@ export default function App() {
           (nextSettings.customSize.width !== prev.settings.customSize.width ||
             nextSettings.customSize.height !== prev.settings.customSize.height ||
             nextSettings.customSize.unit !== prev.settings.customSize.unit);
-        const geometryChanged =
+        const nonSpacingGeometryChanged =
           nextSettings.paperFormat !== prev.settings.paperFormat ||
           nextSettings.orientation !== prev.settings.orientation ||
           nextSettings.dpi !== prev.settings.dpi ||
           customChanged ||
           nextSettings.margins.vertical !== prev.settings.margins.vertical ||
-          nextSettings.margins.horizontal !== prev.settings.margins.horizontal ||
-          nextSettings.margins.tileSpacing !== prev.settings.margins.tileSpacing;
+          nextSettings.margins.horizontal !== prev.settings.margins.horizontal;
+        const spacingChanged = nextSettings.margins.tileSpacing !== prev.settings.margins.tileSpacing;
 
-        const nextPages = geometryChanged
-          ? prev.pages.map((page) => ({
+        let nextPages = prev.pages;
+        if (nonSpacingGeometryChanged) {
+          nextPages = prev.pages.map((page) => {
+            const nextTiles = generateLayoutTiles({
+              photoIds: page.photoIds,
+              assets: prev.assets,
+              layoutMode: page.layoutMode,
+              paperFormat: nextSettings.paperFormat,
+              orientation: nextSettings.orientation,
+              margins: nextSettings.margins,
+              defaultStyle: nextSettings.defaultTileStyle,
+              existingTiles: page.tiles,
+              customSize: nextSettings.customSize,
+              dpi: nextSettings.dpi,
+            });
+            return {
               ...page,
-              tiles: generateLayoutTiles({
-                photoIds: page.photoIds,
-                assets: prev.assets,
-                layoutMode: page.layoutMode,
-                paperFormat: nextSettings.paperFormat,
-                orientation: nextSettings.orientation,
-                margins: nextSettings.margins,
-                defaultStyle: nextSettings.defaultTileStyle,
-                existingTiles: page.tiles,
-                customSize: nextSettings.customSize,
-                dpi: nextSettings.dpi,
-              }),
-            }))
-          : prev.pages;
+              tiles: nextTiles,
+              textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
+            };
+          });
+        } else if (spacingChanged) {
+          const prevSafe = computeSafeArea(
+            prev.settings.paperFormat,
+            prev.settings.orientation,
+            prev.settings.margins,
+            prev.settings.customSize,
+            prev.settings.dpi
+          );
+          const nextSafe = computeSafeArea(
+            nextSettings.paperFormat,
+            nextSettings.orientation,
+            nextSettings.margins,
+            nextSettings.customSize,
+            nextSettings.dpi
+          );
+          nextPages = prev.pages.map((page) => {
+            const nextTiles = adjustTilesForSpacing(page.tiles, prevSafe, nextSafe);
+            return {
+              ...page,
+              tiles: nextTiles,
+              textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
+            };
+          });
+        }
 
         return {
           ...prev,
@@ -232,21 +433,23 @@ export default function App() {
         const nextPages = prev.pages.map((p) => {
           if (p.id !== prev.activePageId) return p;
           const nextPhotoIds = [...p.photoIds, ...newIds];
+          const nextTiles = generateLayoutTiles({
+            photoIds: nextPhotoIds,
+            assets: nextAssets,
+            layoutMode: p.layoutMode,
+            paperFormat: prev.settings.paperFormat,
+            orientation: prev.settings.orientation,
+            margins: prev.settings.margins,
+            defaultStyle: prev.settings.defaultTileStyle,
+            existingTiles: p.tiles,
+            customSize: prev.settings.customSize,
+            dpi: prev.settings.dpi,
+          });
           return {
             ...p,
             photoIds: nextPhotoIds,
-            tiles: generateLayoutTiles({
-              photoIds: nextPhotoIds,
-              assets: nextAssets,
-              layoutMode: p.layoutMode,
-              paperFormat: prev.settings.paperFormat,
-              orientation: prev.settings.orientation,
-              margins: prev.settings.margins,
-              defaultStyle: prev.settings.defaultTileStyle,
-              existingTiles: p.tiles,
-              customSize: prev.settings.customSize,
-              dpi: prev.settings.dpi,
-            }),
+            tiles: nextTiles,
+            textLayers: syncLinkedTextLayers(p.tiles, nextTiles, p.textLayers),
           };
         });
         return { ...prev, assets: nextAssets, pages: nextPages };
@@ -264,21 +467,23 @@ export default function App() {
         const nextPages = prev.pages.map((p) => {
           if (!p.photoIds.includes(assetId)) return p;
           const nextPhotoIds = p.photoIds.filter((id) => id !== assetId);
+          const nextTiles = generateLayoutTiles({
+            photoIds: nextPhotoIds,
+            assets: nextAssets,
+            layoutMode: p.layoutMode,
+            paperFormat: prev.settings.paperFormat,
+            orientation: prev.settings.orientation,
+            margins: prev.settings.margins,
+            defaultStyle: prev.settings.defaultTileStyle,
+            existingTiles: p.tiles.filter((t) => t.imageId !== assetId),
+            customSize: prev.settings.customSize,
+            dpi: prev.settings.dpi,
+          });
           return {
             ...p,
             photoIds: nextPhotoIds,
-            tiles: generateLayoutTiles({
-              photoIds: nextPhotoIds,
-              assets: nextAssets,
-              layoutMode: p.layoutMode,
-              paperFormat: prev.settings.paperFormat,
-              orientation: prev.settings.orientation,
-              margins: prev.settings.margins,
-              defaultStyle: prev.settings.defaultTileStyle,
-              existingTiles: p.tiles.filter((t) => t.imageId !== assetId),
-              customSize: prev.settings.customSize,
-              dpi: prev.settings.dpi,
-            }),
+            tiles: nextTiles,
+            textLayers: syncLinkedTextLayers(p.tiles, nextTiles, p.textLayers),
           };
         });
         return { ...prev, assets: nextAssets, pages: nextPages };
@@ -298,21 +503,23 @@ export default function App() {
         const nextPages = prev.pages.map((p) => {
           if (!p.photoIds.some((id) => removeSet.has(id))) return p;
           const nextPhotoIds = p.photoIds.filter((id) => !removeSet.has(id));
+          const nextTiles = generateLayoutTiles({
+            photoIds: nextPhotoIds,
+            assets: nextAssets,
+            layoutMode: p.layoutMode,
+            paperFormat: prev.settings.paperFormat,
+            orientation: prev.settings.orientation,
+            margins: prev.settings.margins,
+            defaultStyle: prev.settings.defaultTileStyle,
+            existingTiles: p.tiles.filter((t) => !t.imageId || !removeSet.has(t.imageId)),
+            customSize: prev.settings.customSize,
+            dpi: prev.settings.dpi,
+          });
           return {
             ...p,
             photoIds: nextPhotoIds,
-            tiles: generateLayoutTiles({
-              photoIds: nextPhotoIds,
-              assets: nextAssets,
-              layoutMode: p.layoutMode,
-              paperFormat: prev.settings.paperFormat,
-              orientation: prev.settings.orientation,
-              margins: prev.settings.margins,
-              defaultStyle: prev.settings.defaultTileStyle,
-              existingTiles: p.tiles.filter((t) => !t.imageId || !removeSet.has(t.imageId)),
-              customSize: prev.settings.customSize,
-              dpi: prev.settings.dpi,
-            }),
+            tiles: nextTiles,
+            textLayers: syncLinkedTextLayers(p.tiles, nextTiles, p.textLayers),
           };
         });
         return { ...prev, assets: nextAssets, pages: nextPages };
@@ -334,6 +541,7 @@ export default function App() {
           ...p,
           photoIds: [],
           tiles: [],
+          textLayers: syncLinkedTextLayers(p.tiles, [], p.textLayers),
         })),
       };
     });
@@ -349,21 +557,23 @@ export default function App() {
         const nextPhotoIds = exists
           ? page.photoIds.filter((id) => id !== assetId)
           : [...page.photoIds, assetId];
+        const nextTiles = generateLayoutTiles({
+          photoIds: nextPhotoIds,
+          assets: currentDoc.assets,
+          layoutMode: page.layoutMode,
+          paperFormat: currentDoc.settings.paperFormat,
+          orientation: currentDoc.settings.orientation,
+          margins: currentDoc.settings.margins,
+          defaultStyle: currentDoc.settings.defaultTileStyle,
+          existingTiles: exists ? page.tiles.filter((t) => t.imageId !== assetId) : page.tiles,
+          customSize: currentDoc.settings.customSize,
+          dpi: currentDoc.settings.dpi,
+        });
         return {
           ...page,
           photoIds: nextPhotoIds,
-          tiles: generateLayoutTiles({
-            photoIds: nextPhotoIds,
-            assets: currentDoc.assets,
-            layoutMode: page.layoutMode,
-            paperFormat: currentDoc.settings.paperFormat,
-            orientation: currentDoc.settings.orientation,
-            margins: currentDoc.settings.margins,
-            defaultStyle: currentDoc.settings.defaultTileStyle,
-            existingTiles: exists ? page.tiles.filter((t) => t.imageId !== assetId) : page.tiles,
-            customSize: currentDoc.settings.customSize,
-            dpi: currentDoc.settings.dpi,
-          }),
+          tiles: nextTiles,
+          textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
         };
       });
     },
@@ -425,14 +635,77 @@ export default function App() {
     });
   }, [selectedTileIds, updateActivePage]);
 
-  const handleApplyTileStyleToAll = useCallback(
-    (style: TileStyle) => {
-      updateActivePage((page) => ({
+  const handleUpdateGlobalTileStyle = useCallback(
+    (patch: Partial<TileStyle>) => {
+      setDoc((prev) => {
+        const nextDefault = { ...prev.settings.defaultTileStyle, ...patch };
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            defaultTileStyle: nextDefault,
+          },
+          pages: prev.pages.map((p) => ({
+            ...p,
+            tiles: p.tiles.map((t) => ({
+              ...t,
+              style: resolveTileStyle(t, nextDefault),
+            })),
+          })),
+        };
+      });
+    },
+    [setDoc]
+  );
+
+  const handleApplyTileStyleToSelected = useCallback(
+    (patch: Partial<TileStyle>) => {
+      if (selectedTileIds.length === 0) return;
+      updateActivePage((page, currentDoc) => ({
         ...page,
-        tiles: page.tiles.map((t) => ({ ...t, style: { ...style } })),
+        tiles: page.tiles.map((t) => {
+          if (!selectedTileIds.includes(t.id)) return t;
+          const nextOverride: Partial<TileStyle> = {
+            ...(t.styleOverride || {}),
+            ...patch,
+          };
+          return {
+            ...t,
+            styleOverride: nextOverride,
+            style: resolveTileStyle(
+              { styleOverride: nextOverride },
+              currentDoc.settings.defaultTileStyle
+            ),
+          };
+        }),
       }));
     },
-    [updateActivePage]
+    [selectedTileIds, updateActivePage]
+  );
+
+  const handleApplyTileStyleToAll = useCallback(
+    (style: TileStyle) => {
+      setDoc((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          defaultTileStyle: { ...style },
+        },
+        pages: prev.pages.map((p) =>
+          p.id === prev.activePageId
+            ? {
+                ...p,
+                tiles: p.tiles.map((t) => ({
+                  ...t,
+                  styleOverride: undefined,
+                  style: { ...style },
+                })),
+              }
+            : p
+        ),
+      }));
+    },
+    [setDoc]
   );
 
   const handleApplyFitFillToAll = useCallback(
@@ -520,6 +793,10 @@ export default function App() {
       align: 'center',
       hasBackground: true,
       backgroundColor: '#ffffff',
+      backgroundOpacity: 100,
+      borderRadius: 0,
+      vertical: false,
+      linkedTileId: null,
       zOrder: 'above-tiles',
     };
 
@@ -529,6 +806,7 @@ export default function App() {
     }));
     setSelectedTextId(newLayer.id);
     setSelectedTileIds([]);
+    setLinkTargetMode(false);
     setSidebarTab('text');
   }, [updateActivePage]);
 
@@ -564,7 +842,10 @@ export default function App() {
         ...page,
         textLayers: page.textLayers.filter((l) => l.id !== id),
       }));
-      if (selectedTextId === id) setSelectedTextId(null);
+      if (selectedTextId === id) {
+        setSelectedTextId(null);
+        setLinkTargetMode(false);
+      }
     },
     [selectedTextId, updateActivePage]
   );
@@ -585,21 +866,23 @@ export default function App() {
           page.tiles.filter((t) => tilesToRemove.has(t.id)).map((t) => t.imageId).filter(Boolean)
         );
         const nextPhotoIds = page.photoIds.filter((id) => !removedImageIds.has(id));
+        const nextTiles = generateLayoutTiles({
+          photoIds: nextPhotoIds,
+          assets: currentDoc.assets,
+          layoutMode: page.layoutMode,
+          paperFormat: currentDoc.settings.paperFormat,
+          orientation: currentDoc.settings.orientation,
+          margins: currentDoc.settings.margins,
+          defaultStyle: currentDoc.settings.defaultTileStyle,
+          existingTiles: page.tiles.filter((t) => !tilesToRemove.has(t.id)),
+          customSize: currentDoc.settings.customSize,
+          dpi: currentDoc.settings.dpi,
+        });
         return {
           ...page,
           photoIds: nextPhotoIds,
-          tiles: generateLayoutTiles({
-            photoIds: nextPhotoIds,
-            assets: currentDoc.assets,
-            layoutMode: page.layoutMode,
-            paperFormat: currentDoc.settings.paperFormat,
-            orientation: currentDoc.settings.orientation,
-            margins: currentDoc.settings.margins,
-            defaultStyle: currentDoc.settings.defaultTileStyle,
-            existingTiles: page.tiles.filter((t) => !tilesToRemove.has(t.id)),
-            customSize: currentDoc.settings.customSize,
-            dpi: currentDoc.settings.dpi,
-          }),
+          tiles: nextTiles,
+          textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
         };
       });
       setSelectedTileIds([]);
@@ -618,6 +901,7 @@ export default function App() {
     });
     setSelectedTileIds([]);
     setSelectedTextId(null);
+    setLinkTargetMode(false);
   }, [activePage.layoutMode, setDoc]);
 
   const handleDuplicatePage = useCallback(
@@ -625,12 +909,22 @@ export default function App() {
       setDoc((prev) => {
         const src = prev.pages.find((p) => p.id === pageId);
         if (!src) return prev;
+        const tileIdMap = new Map<string, string>();
+        const copiedTiles = src.tiles.map((t) => {
+          const nextId = createUuid();
+          tileIdMap.set(t.id, nextId);
+          return { ...t, id: nextId };
+        });
         const copy: Page = {
           ...src,
           id: createUuid(),
           name: `${src.name} Copy`,
-          tiles: src.tiles.map((t) => ({ ...t, id: createUuid() })),
-          textLayers: src.textLayers.map((l) => ({ ...l, id: createUuid() })),
+          tiles: copiedTiles,
+          textLayers: src.textLayers.map((l) => ({
+            ...l,
+            id: createUuid(),
+            linkedTileId: l.linkedTileId ? tileIdMap.get(l.linkedTileId) ?? null : null,
+          })),
         };
         return {
           ...prev,
@@ -930,6 +1224,16 @@ export default function App() {
         onSaveProject={() => setSaveOpen(true)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenExport={() => setExportOpen(true)}
+        snapEnabled={doc.settings.snapEnabled !== false}
+        onToggleSnap={() =>
+          handleUpdateSettings(
+            (prev) => ({ ...prev, snapEnabled: prev.snapEnabled === false ? true : false }),
+            false
+          )
+        }
+        appVersion={updateStatus.currentVersion || buildAppVersion}
+        updateAvailable={updateStatus.status === 'available' || updateStatus.status === 'downloaded'}
+        onCheckForUpdates={handleCheckForUpdates}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onToggleMobileSidebar={() => setMobileSidebarOpen((o) => !o)}
@@ -960,14 +1264,20 @@ export default function App() {
             onRandomizeLayout={handleRandomizeLayout}
             settings={doc.settings}
             onUpdateSettings={handleUpdateSettings}
+            tiles={activePage.tiles}
+            assets={doc.assets}
             selectedTiles={selectedTiles}
             editTileMode={editTileMode}
             onToggleEditTileMode={() => setEditTileMode((m) => !m)}
             onToggleLockPositionSelected={handleToggleLockPositionSelected}
             onToggleLockAspectSelected={handleToggleLockAspectSelected}
+            onUpdateGlobalTileStyle={handleUpdateGlobalTileStyle}
+            onApplyTileStyleToSelected={handleApplyTileStyleToSelected}
             onApplyTileStyleToAll={handleApplyTileStyleToAll}
             onApplyFitFillToAll={handleApplyFitFillToAll}
             selectedTextLayer={selectedTextLayer}
+            linkTargetMode={linkTargetMode}
+            onToggleLinkTargetMode={() => setLinkTargetMode((m) => !m)}
             onAddTextLayer={handleAddTextLayer}
             onUpdateTextLayer={(id, patch) => handleUpdateTextLayer(id, patch, true)}
             onCenterTextLayer={handleCenterTextLayer}
@@ -986,16 +1296,31 @@ export default function App() {
           selectedTileIds={selectedTileIds}
           selectedTextId={selectedTextId}
           editTileMode={editTileMode}
+          linkTargetMode={linkTargetMode}
+          onPickTileForTextLink={(tileId) => {
+            if (selectedTextId) {
+              handleUpdateTextLayer(selectedTextId, { linkedTileId: tileId }, true);
+            }
+            setLinkTargetMode(false);
+          }}
           onSelectTiles={handleSelectTiles}
           onSelectText={(id) => {
             setSelectedTextId(id);
+            if (!id) setLinkTargetMode(false);
             if (id) setSidebarTab('text');
           }}
           onToggleEditTileMode={(active) =>
             setEditTileMode((prev) => (typeof active === 'boolean' ? active : !prev))
           }
           onUpdateTiles={(nextTiles, commit = true) =>
-            updateActivePage((p) => ({ ...p, tiles: nextTiles }), commit)
+            updateActivePage(
+              (p) => ({
+                ...p,
+                tiles: nextTiles,
+                textLayers: syncLinkedTextLayers(p.tiles, nextTiles, p.textLayers),
+              }),
+              commit
+            )
           }
           onSwapTiles={(sourceId, targetId) =>
             updateActivePage((p) => ({
@@ -1030,6 +1355,7 @@ export default function App() {
           setDoc((prev) => ({ ...prev, activePageId: id }), false);
           setSelectedTileIds([]);
           setSelectedTextId(null);
+          setLinkTargetMode(false);
         }}
         onAddPage={handleAddPage}
         onDuplicatePage={handleDuplicatePage}
@@ -1072,6 +1398,17 @@ export default function App() {
           showToast(`Exported ${format.toUpperCase()} successfully`);
         }}
         onClose={() => setExportOpen(false)}
+      />
+
+      <CheckUpdatesModal
+        open={updatesOpen}
+        status={updateStatus}
+        isElectron={Boolean(window.electronAPI?.isElectron)}
+        onCheckNow={handleCheckForUpdates}
+        onDownloadAndInstall={handleDownloadUpdate}
+        onRestartAndInstall={handleRestartAndInstall}
+        onOpenReleases={handleOpenReleases}
+        onClose={() => setUpdatesOpen(false)}
       />
 
       {/* Toast Notification */}

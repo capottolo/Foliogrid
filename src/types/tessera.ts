@@ -16,6 +16,8 @@ export type LayoutMode =
   | 'all-circle'
   | 'vertical-rect'
   | 'horizontal-rect'
+  | 'two-columns'
+  | 'center-frame'
   | 'adaptive-ratio'
   | 'hierarchical-mosaic';
 
@@ -66,6 +68,7 @@ export interface Tile {
   lockPosition: boolean;
   lockAspectRatio: boolean;
   style: TileStyle;
+  styleOverride?: Partial<TileStyle>;
   transform: TileImageTransform;
 }
 
@@ -97,6 +100,10 @@ export interface TextLayer {
   align: TextAlign;
   hasBackground: boolean;
   backgroundColor: string;
+  backgroundOpacity?: number; // 0..100 % (alpha applied only to fill)
+  borderRadius?: number; // 0..50 px corner radius (default 0)
+  vertical?: boolean;
+  linkedTileId?: string | null;
   zOrder: TextZOrder;
 }
 
@@ -143,6 +150,7 @@ export interface ProjectSettings {
   margins: MarginsConfig;
   defaultTileStyle: TileStyle;
   watermark: WatermarkConfig;
+  snapEnabled?: boolean;
 }
 
 export interface ProjectDocument {
@@ -170,8 +178,37 @@ export interface AppDefaults {
 export interface SnapGuide {
   axis: 'x' | 'y';
   position: number; // normalized 0..1 on sheet
-  kind: 'center' | 'margin' | 'edge';
+  kind: 'center' | 'margin' | 'edge' | 'size-match';
+  activeRect?: { x: number; y: number; w: number; h: number };
+  matchRect?: { x: number; y: number; w: number; h: number };
+  label?: string;
 }
 
 export type ExportFormat = 'jpg' | 'png' | 'pdf' | 'tif';
 export type ProjectSaveMode = 'embedded' | 'linked';
+
+export type AppUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+export interface AppUpdateStatusEvent {
+  status: AppUpdatePhase;
+  currentVersion?: string;
+  version?: string;
+  releaseName?: string;
+  releaseDate?: string;
+  releaseNotes?: string;
+  percent?: number;
+  transferred?: number;
+  total?: number;
+  bytesPerSecond?: number;
+  message?: string;
+  devMode?: boolean;
+  releasesUrl?: string;
+}
+

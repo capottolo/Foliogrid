@@ -11,6 +11,11 @@ declare module 'utif' {
   export function toRGBA8(ifd: Record<string, unknown>): Uint8Array;
 }
 
+declare const __APP_VERSION__: string;
+declare const __GITHUB_REPO__: string;
+
+type GlobalAppUpdateStatusEvent = import('./tessera').AppUpdateStatusEvent;
+
 interface ElectronAPI {
   isElectron: boolean;
   platform: string;
@@ -18,6 +23,14 @@ interface ElectronAPI {
     getDefaults: () => Promise<unknown>;
     setDefaults: (defaults: unknown) => Promise<boolean>;
   };
+  updater?: {
+    getInfo: () => Promise<{ version: string; isPackaged: boolean; releasesUrl: string }>;
+    checkForUpdates: () => Promise<Partial<GlobalAppUpdateStatusEvent> & { ok?: boolean }>;
+    downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
+    quitAndInstall: () => Promise<boolean>;
+    onStatus: (callback: (payload: GlobalAppUpdateStatusEvent) => void) => () => void;
+  };
+  openExternal?: (url: string) => Promise<boolean>;
   saveProject: (payload: { suggestedName: string; jsonContent: string }) => Promise<{ canceled: boolean; filePath?: string }>;
   openProject: () => Promise<{ canceled: boolean; filePath?: string; content?: string }>;
   saveExport: (payload: {

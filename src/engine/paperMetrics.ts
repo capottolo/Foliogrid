@@ -335,3 +335,26 @@ export function computeWatermarkRect(
 
   return { x, y, w, h };
 }
+
+export function hexToRgba(hex: string, opacityPercent: number = 100): string {
+  const alpha = Math.max(0, Math.min(1, opacityPercent / 100));
+  const raw = (hex || '#ffffff').trim();
+  if (!raw.startsWith('#')) {
+    return raw;
+  }
+  const clean = raw.slice(1);
+  let r = 255;
+  let g = 255;
+  let b = 255;
+  if (clean.length === 3) {
+    r = parseInt(clean[0] + clean[0], 16) || 0;
+    g = parseInt(clean[1] + clean[1], 16) || 0;
+    b = parseInt(clean[2] + clean[2], 16) || 0;
+  } else if (clean.length >= 6) {
+    r = parseInt(clean.slice(0, 2), 16) || 0;
+    g = parseInt(clean.slice(2, 4), 16) || 0;
+    b = parseInt(clean.slice(4, 6), 16) || 0;
+  }
+  return `rgba(${r}, ${g}, ${b}, ${Number(alpha.toFixed(3))})`;
+}
+

@@ -4,7 +4,12 @@ on:
   push:
     branches:
       - '**'
+    tags:
+      - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows-exe:
@@ -27,18 +32,22 @@ jobs:
           npm run lint
           npm test
 
-      - name: Build Vite bundle & Windows .exe (NSIS + Portable)
+      - name: Build Vite bundle & Windows .exe (NSIS + Portable + latest.yml)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           npm run build
           npx electron-builder --win --publish never
 
-      - name: Upload Windows .exe artifacts
+      - name: Upload Windows .exe & updater artifacts
         uses: actions/upload-artifact@v4
         with:
           name: FolioGrid-Windows-EXE
-          path: dist-electron/*.exe
+          path: |
+            dist-electron/*.exe
+            dist-electron/*.blockmap
+            dist-electron/latest*.yml
           if-no-files-found: error
 
   build-macos-app:
@@ -61,18 +70,69 @@ jobs:
           npm run lint
           npm test
 
-      - name: Build Vite bundle & macOS .dmg / .zip (arm64 + x64)
+      - name: Build Vite bundle & macOS .dmg / .zip (arm64 + x64 + latest-mac.yml)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           npm run build
           npx electron-builder --mac --arm64 --x64 --publish never
 
-      - name: Upload macOS .dmg & .zip artifacts
+      - name: Upload macOS .dmg, .zip & updater artifacts
         uses: actions/upload-artifact@v4
         with:
           name: FolioGrid-macOS
           path: |
             dist-electron/*.dmg
             dist-electron/*.zip
+            dist-electron/*.blockmap
+            dist-electron/latest*.yml
           if-no-files-found: error
+
+  publish-github-release:
+    needs: [build-windows-exe, build-macos-app]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            PKG_VER=$(node -p "require('./package.json').version")
+            echo "tag=v${PKG_VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: FolioGrid-Windows-EXE
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: FolioGrid-macOS
+          path: release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: FolioGrid ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            release-assets/*.exe
+            release-assets/*.dmg
+            release-assets/*.zip
+            release-assets/*.blockmap
+            release-assets/*.yml

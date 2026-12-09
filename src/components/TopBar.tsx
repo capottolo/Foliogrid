@@ -4,8 +4,10 @@ import {
   FolderOpen,
   ImagePlus,
   Keyboard,
+  Magnet,
   Moon,
   Redo2,
+  RefreshCw,
   Save,
   Sun,
   Undo2,
@@ -25,6 +27,11 @@ interface TopBarProps {
   onSaveProject: () => void;
   onOpenShortcuts: () => void;
   onOpenExport: () => void;
+  snapEnabled?: boolean;
+  onToggleSnap?: () => void;
+  appVersion?: string;
+  updateAvailable?: boolean;
+  onCheckForUpdates?: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
   onToggleMobileSidebar?: () => void;
@@ -42,6 +49,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSaveProject,
   onOpenShortcuts,
   onOpenExport,
+  snapEnabled = true,
+  onToggleSnap,
+  appVersion = '1.0.0',
+  updateAvailable = false,
+  onCheckForUpdates,
   theme,
   onToggleTheme,
   onToggleMobileSidebar,
@@ -156,8 +168,26 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
       </nav>
 
-      {/* Zone 3: Theme Switch, PWA Install & Primary Export CTA */}
+      {/* Zone 3: Snap Guides Toggle, Theme Switch, PWA Install & Primary Export CTA */}
       <div className="flex items-center gap-2 shrink-0">
+        {onToggleSnap && (
+          <button
+            type="button"
+            onClick={onToggleSnap}
+            aria-pressed={snapEnabled}
+            aria-label="Toggle Snap Guides"
+            title={snapEnabled ? 'Smart Snap Guides: ON' : 'Smart Snap Guides: OFF'}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              snapEnabled
+                ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Magnet className="w-3.5 h-3.5" />
+            <span>Snap</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleTheme}
@@ -168,6 +198,30 @@ export const TopBar: React.FC<TopBarProps> = ({
           {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5 text-slate-600" />}
           <span className="hidden xl:inline">{theme === 'dark' ? 'Light' : 'Dark'}</span>
         </button>
+
+        {onCheckForUpdates && (
+          <button
+            type="button"
+            onClick={onCheckForUpdates}
+            aria-label="Check for Updates"
+            title={`Check for Updates (v${appVersion})`}
+            className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              updateAvailable
+                ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Check for Updates</span>
+            <span className="font-mono-tabular text-[11px] opacity-80">v{appVersion}</span>
+            {updateAvailable && (
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+              />
+            )}
+          </button>
+        )}
 
         <PWAInstallButton />
 

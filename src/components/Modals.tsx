@@ -1,7 +1,21 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Download, FileArchive, Layers, Save, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FileArchive,
+  Layers,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import type {
   AppDefaults,
+  AppUpdateStatusEvent,
   BackgroundType,
   CustomUnit,
   DpiOption,
@@ -13,6 +27,7 @@ import type {
   ThemeMode,
 } from '../types/tessera';
 import { convertUnitValue, getPaperDimensionsMm, getSheetPixelDimensions } from '../engine/paperMetrics';
+import { formatTransferBytes, normalizeReleaseNotesText } from '../engine/updaterHelpers';
 
 /* ==================== SHORTCUTS & DEFAULTS MODAL ==================== */
 interface ShortcutsModalProps {
@@ -743,3 +758,240 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     </div>
   );
 };
+
+/* ==================== CHECK FOR UPDATES MODAL ==================== */
+interface CheckUpdatesModalProps {
+  open: boolean;
+  status: AppUpdateStatusEvent;
+  isElectron: boolean;
+  onCheckNow: () => void;
+  onDownloadAndInstall: () => void;
+  onRestartAndInstall: () => void;
+  onOpenReleases: (url: string) => void;
+  onClose: () => void;
+}
+
+export const CheckUpdatesModal: React.FC<CheckUpdatesModalProps> = ({
+  open,
+  status,
+  isElectron,
+  onCheckNow,
+  onDownloadAndInstall,
+  onRestartAndInstall,
+  onOpenReleases,
+  onClose,
+}) => {
+  if (!open) return null;
+
+  const currentVersion = status.currentVersion || '1.0.0';
+  const releasesUrl = status.releasesUrl || 'https://github.com';
+  const notesText = normalizeReleaseNotesText(status.releaseNotes);
+  const percent = Math.max(0, Math.min(100, Math.round(status.percent ?? 0)));
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="updates-modal-title"
+    >
+      <div className="w-full max-w-lg rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <h2 id="updates-modal-title" className="text-base font-bold text-slate-900 dark:text-slate-100">
+              Software Updates
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Current version: <span className="font-mono-tabular font-semibold text-slate-700 dark:text-slate-200">v{currentVersion}</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Updates"
+            className="w-8 h-8 rounded-md flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {status.status === 'checking' && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 flex items-center gap-3">
+              <RefreshCw className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
+              <div>
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Checking GitHub Releases...
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Looking for newer builds compatible with your system.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {(status.status === 'idle' || status.status === 'up-to-date') && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  You&apos;re up to date (v{currentVersion})
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {status.message || 'No newer version is currently published on GitHub Releases.'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {status.status === 'available' && (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-4 flex items-start gap-3">
+                <Sparkles className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Update Available: v{status.version || 'New Release'}
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    {status.releaseName && status.releaseName !== `v${status.version}`
+                      ? `${status.releaseName} is ready to install.`
+                      : 'A newer desktop release is available on GitHub Releases.'}
+                  </p>
+                </div>
+              </div>
+
+              {notesText && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Release Notes
+                  </p>
+                  <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                    {notesText}
+                  </div>
+                </div>
+              )}
+
+              {!isElectron && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Automatic in-app installation is available inside the packaged desktop app. Use the GitHub Releases link below to download installers directly.
+                </p>
+              )}
+            </div>
+          )}
+
+          {status.status === 'downloading' && (
+            <div className="space-y-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-100">
+                <span>Downloading v{status.version || 'update'}...</span>
+                <span className="font-mono-tabular">{percent}%</span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-150"
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+              {typeof status.total === 'number' && status.total > 0 && (
+                <p className="text-[11px] font-mono-tabular text-slate-500 dark:text-slate-400">
+                  {formatTransferBytes(status.transferred || 0)} / {formatTransferBytes(status.total)}
+                </p>
+              )}
+            </div>
+          )}
+
+          {status.status === 'downloaded' && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  v{status.version || 'Update'} Ready to Install
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  The installer has finished downloading. Restart FolioGrid now to apply the update.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {status.status === 'error' && (
+            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 p-4 flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Unable to complete update check
+                </p>
+                <p className="text-xs text-red-700 dark:text-red-300 break-words leading-relaxed">
+                  {status.message || 'Could not reach GitHub Releases. You can open the GitHub Releases page manually.'}
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/50">
+          <a
+            href={releasesUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={
+              isElectron
+                ? (e) => {
+                    e.preventDefault();
+                    onOpenReleases(releasesUrl);
+                  }
+                : undefined
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            <span>Open GitHub Releases</span>
+          </a>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Close
+            </button>
+
+            {status.status === 'available' && isElectron && (
+              <button
+                type="button"
+                onClick={onDownloadAndInstall}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download &amp; Install</span>
+              </button>
+            )}
+
+            {status.status === 'downloaded' && isElectron && (
+              <button
+                type="button"
+                onClick={onRestartAndInstall}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Restart &amp; Install</span>
+              </button>
+            )}
+
+            {(status.status === 'idle' || status.status === 'up-to-date' || status.status === 'error') && (
+              <button
+                type="button"
+                onClick={onCheckNow}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Check Again</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+

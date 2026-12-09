@@ -9,12 +9,15 @@ import type {
   ProjectSettings,
   TextLayer,
   Tile,
+  TileStyle,
 } from '../types/tessera';
+import { resolveTileStyle } from './layoutEngine';
 import {
   computeTileImageDrawBox,
   computeWatermarkRect,
   getPaperDimensionsMm,
   getSheetPixelDimensions,
+  hexToRgba,
   isWatermarkVisibleOnPage,
   mmToPdfPoints,
 } from './paperMetrics';
@@ -37,8 +40,13 @@ function drawRoundedRectPath(
   h: number,
   r: number
 ) {
-  const radius = Math.min(r, w / 2, h / 2);
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.beginPath();
+  if (radius <= 0) {
+    ctx.rect(x, y, w, h);
+    ctx.closePath();
+    return;
+  }
   ctx.moveTo(x + radius, y);
   ctx.arcTo(x + w, y, x + w, y + h, radius);
   ctx.arcTo(x + w, y + h, x, y + h, radius);
@@ -99,8 +107,10 @@ function paintTile(
   trimH: number,
   offsetX: number,
   offsetY: number,
-  dpiScale: number
+  dpiScale: number,
+  defaultStyle?: TileStyle
 ) {
+  const effStyle = defaultStyle ? resolveTileStyle(tile, defaultStyle) : tile.style;
   const x = offsetX + tile.x * trimW;
   const y = offsetY + tile.y * trimH;
   const w = tile.w * trimW;
@@ -114,11 +124,11 @@ function paintTile(
       ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
       ctx.closePath();
     } else {
-      drawRoundedRectPath(ctx, x, y, w, h, tile.style.cornerRadius * dpiScale);
+      drawRoundedRectPath(ctx, x, y, w, h, effStyle.cornerRadius * dpiScale);
     }
   };
 
-  if (tile.style.shadow) {
+  if (effStyle.shadow) {
     ctx.save();
     ctx.shadowColor = 'rgba(15, 23, 42, 0.22)';
     ctx.shadowBlur = 16 * dpiScale;
@@ -157,10 +167,10 @@ function paintTile(
   }
   ctx.restore();
 
-  if (tile.style.borderWidth > 0) {
+  if (effStyle.borderWidth > 0) {
     buildClip();
-    ctx.strokeStyle = tile.style.borderColor || '#ffffff';
-    ctx.lineWidth = tile.style.borderWidth * dpiScale;
+    ctx.strokeStyle = effStyle.borderColor || '#ffffff';
+    ctx.lineWidth = effStyle.borderWidth * dpiScale;
     ctx.stroke();
   }
 
@@ -183,8 +193,9 @@ function paintTextLayer(
 
   ctx.save();
   if (layer.hasBackground) {
-    drawRoundedRectPath(ctx, x, y, w, h, 6 * dpiScale);
-    ctx.fillStyle = layer.backgroundColor || 'rgba(255,255,255,0.85)';
+    const bgRadius = Math.max(0, (layer.borderRadius ?? 0) * dpiScale);
+    drawRoundedRectPath(ctx, x, y, w, h, bgRadius);
+    ctx.fillStyle = hexToRgba(layer.backgroundColor || '#ffffff', layer.backgroundOpacity ?? 100);
     ctx.fill();
   }
 
@@ -200,14 +211,25 @@ function paintTextLayer(
   const lines = layer.text.split('\n');
   const lineHeight = scaledFontSize * 1.25;
   const totalTextH = lines.length * lineHeight;
-  const startY = y + h / 2 - totalTextH / 2 + lineHeight / 2;
 
-  const anchorX =
-    layer.align === 'left' ? x + pad : layer.align === 'right' ? x + w - pad : x + w / 2;
+  if (layer.vertical) {
+    ctx.translate(x + w / 2, y + h / 2);
+    ctx.rotate(Math.PI / 2);
+    const startY = -totalTextH / 2 + lineHeight / 2;
+    const anchorX =
+      layer.align === 'left' ? -h / 2 + pad : layer.align === 'right' ? h / 2 - pad : 0;
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, anchorX, startY + idx * lineHeight, Math.max(10, h - pad * 2));
+    });
+  } else {
+    const startY = y + h / 2 - totalTextH / 2 + lineHeight / 2;
+    const anchorX =
+      layer.align === 'left' ? x + pad : layer.align === 'right' ? x + w - pad : x + w / 2;
 
-  lines.forEach((line, idx) => {
-    ctx.fillText(line, anchorX, startY + idx * lineHeight, Math.max(10, w - pad * 2));
-  });
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, anchorX, startY + idx * lineHeight, Math.max(10, w - pad * 2));
+    });
+  }
   ctx.restore();
 }
 
@@ -316,7 +338,17 @@ export async function renderPageToCanvas(
   // Tiles
   for (const tile of page.tiles) {
     const img = tile.imageId ? loadedImages.get(tile.imageId) : undefined;
-    paintTile(ctx, tile, img, trimWidthPx, trimHeightPx, bleedPx, bleedPx, dpiScale);
+    paintTile(
+      ctx,
+      tile,
+      img,
+      trimWidthPx,
+      trimHeightPx,
+      bleedPx,
+      bleedPx,
+      dpiScale,
+      settings.defaultTileStyle
+    );
   }
 
   // Above-tiles text layers
@@ -529,7 +561,17 @@ export async function exportProject(
             img = undefined;
           }
         }
-        paintTile(tileCtx, tile, img, trimWidthPx, trimHeightPx, bleedPx, bleedPx, dpiScale);
+        paintTile(
+          tileCtx,
+          tile,
+          img,
+          trimWidthPx,
+          trimHeightPx,
+          bleedPx,
+          bleedPx,
+          dpiScale,
+          doc.settings.defaultTileStyle
+        );
         allIfds.push(makeIfdFromCanvas(tileCanvas, `Page ${pIdx + 1} - Tile ${tIdx + 1}`));
       }
 

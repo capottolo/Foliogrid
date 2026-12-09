@@ -8,15 +8,17 @@ import {
   Bold,
   Circle,
   Columns,
+  Columns2,
   FileText,
+  Frame,
   Grid2x2,
   Italic,
   LayoutGrid,
+  Link,
   Link2,
   Link2Off,
   Lock,
   Maximize2,
-  Palette,
   Plus,
   Ratio,
   RectangleHorizontal,
@@ -27,6 +29,7 @@ import {
   Stamp,
   Trash2,
   Type,
+  Unlink,
   Unlock,
   Upload,
 } from 'lucide-react';
@@ -35,6 +38,7 @@ import type {
   BleedMm,
   CustomUnit,
   DpiOption,
+  ImageAsset,
   LayoutMode,
   Orientation,
   PaperFormat,
@@ -49,9 +53,10 @@ import {
   getPaperDimensionsMm,
   getSheetPixelDimensions,
 } from '../engine/paperMetrics';
+import { resolveTileStyle } from '../engine/layoutEngine';
 import { useAvailableFonts } from '../hooks/useFonts';
 
-export type SidebarTab = 'layout' | 'sheet' | 'style' | 'text' | 'logo';
+export type SidebarTab = 'layout' | 'sheet' | 'text' | 'logo';
 
 interface LeftSidebarProps {
   activeTab: SidebarTab;
@@ -62,14 +67,20 @@ interface LeftSidebarProps {
   onRandomizeLayout: () => void;
   settings: ProjectSettings;
   onUpdateSettings: (updater: (prev: ProjectSettings) => ProjectSettings) => void;
+  tiles: Tile[];
+  assets: ImageAsset[];
   selectedTiles: Tile[];
   editTileMode: boolean;
   onToggleEditTileMode: () => void;
   onToggleLockPositionSelected: () => void;
   onToggleLockAspectSelected: () => void;
+  onUpdateGlobalTileStyle: (patch: Partial<TileStyle>) => void;
+  onApplyTileStyleToSelected: (patch: Partial<TileStyle>) => void;
   onApplyTileStyleToAll: (style: TileStyle) => void;
   onApplyFitFillToAll: (fitMode: 'fill' | 'fit') => void;
   selectedTextLayer: TextLayer | null;
+  linkTargetMode?: boolean;
+  onToggleLinkTargetMode?: () => void;
   onAddTextLayer: () => void;
   onUpdateTextLayer: (id: string, patch: Partial<TextLayer>) => void;
   onCenterTextLayer: (id: string, axis: 'horizontal' | 'vertical') => void;
@@ -90,6 +101,8 @@ const LAYOUT_ITEMS: Array<{
   { mode: 'all-circle', label: 'All Circle', desc: '1:1 circular masks', icon: <Circle className="w-4 h-4" /> },
   { mode: 'vertical-rect', label: 'Vertical Rect', desc: 'Full-height columns', icon: <RectangleVertical className="w-4 h-4" /> },
   { mode: 'horizontal-rect', label: 'Horizontal Rect', desc: 'Full-width rows', icon: <RectangleHorizontal className="w-4 h-4" /> },
+  { mode: 'two-columns', label: 'Two Columns', desc: 'Balanced dual columns', icon: <Columns2 className="w-4 h-4" /> },
+  { mode: 'center-frame', label: 'Center Frame', desc: 'Hero center & frame', icon: <Frame className="w-4 h-4" /> },
   { mode: 'adaptive-ratio', label: 'Adaptive Ratio', desc: 'Uncropped proportions', icon: <Columns className="w-4 h-4" /> },
   { mode: 'hierarchical-mosaic', label: 'Hierarchical Mosaic', desc: 'Asymmetric treemap', icon: <LayoutGrid className="w-4 h-4" /> },
 ];
@@ -108,14 +121,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onRandomizeLayout,
   settings,
   onUpdateSettings,
+  tiles,
+  assets,
   selectedTiles,
   editTileMode,
   onToggleEditTileMode,
   onToggleLockPositionSelected,
   onToggleLockAspectSelected,
+  onUpdateGlobalTileStyle,
+  onApplyTileStyleToSelected,
   onApplyTileStyleToAll,
   onApplyFitFillToAll,
   selectedTextLayer,
+  linkTargetMode = false,
+  onToggleLinkTargetMode,
   onAddTextLayer,
   onUpdateTextLayer,
   onCenterTextLayer,
@@ -126,7 +145,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onOpenShortcuts,
 }) => {
   const { fonts, hasLocalFonts, canQueryLocalFonts, loadLocalFonts } = useAvailableFonts();
-  const [tileStyleDraft, setTileStyleDraft] = useState<TileStyle>(settings.defaultTileStyle);
+  const [applyToSelectedOnly, setApplyToSelectedOnly] = useState(false);
   const logoInputRef = React.useRef<HTMLInputElement>(null);
 
   const handleUploadWatermarkFile = (files: FileList | null) => {
@@ -182,16 +201,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     settings.customSize
   );
 
-  const activeStyle = selectedTiles.length > 0 ? selectedTiles[0].style : tileStyleDraft;
+  const activeStyle =
+    applyToSelectedOnly && selectedTiles.length > 0
+      ? resolveTileStyle(selectedTiles[0], settings.defaultTileStyle)
+      : settings.defaultTileStyle;
+
+  const styleControlsDisabled = applyToSelectedOnly && selectedTiles.length === 0;
 
   const updateActiveTileStyle = (patch: Partial<TileStyle>) => {
-    const next = { ...activeStyle, ...patch };
-    setTileStyleDraft(next);
-    onUpdateSettings((prev) => ({
-      ...prev,
-      defaultTileStyle: next,
-    }));
-    onApplyTileStyleToAll(next);
+    if (applyToSelectedOnly) {
+      if (selectedTiles.length === 0) return;
+      onApplyTileStyleToSelected(patch);
+      return;
+    }
+    onUpdateGlobalTileStyle(patch);
   };
 
   const anySelectedPosLocked = selectedTiles.some((t) => t.lockPosition);
@@ -203,12 +226,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       className="w-80 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col h-full overflow-hidden select-none"
     >
       {/* Clear Icon + Label Navigation Tabs */}
-      <div className="grid grid-cols-5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-1 gap-1 shrink-0">
+      <div className="grid grid-cols-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-1 gap-1 shrink-0">
         {(
           [
             { id: 'layout', label: 'Layout', icon: <Grid2x2 className="w-4 h-4" /> },
             { id: 'sheet', label: 'Sheet', icon: <FileText className="w-4 h-4" /> },
-            { id: 'style', label: 'Style', icon: <Palette className="w-4 h-4" /> },
             { id: 'text', label: 'Text', icon: <Type className="w-4 h-4" /> },
             { id: 'logo', label: 'Logo', icon: <Stamp className="w-4 h-4" /> },
           ] as const
@@ -393,6 +415,216 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   <span>Fit All Tiles</span>
                 </button>
               </div>
+            </section>
+
+            {/* Margins & Spacing */}
+            <section className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Margins &amp; Spacing
+              </h2>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                  <span>Tile Spacing</span>
+                  <span className="font-mono-tabular">{settings.margins.tileSpacing} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={settings.margins.tileSpacing}
+                  onChange={(e) =>
+                    onUpdateSettings((prev) => ({
+                      ...prev,
+                      margins: { ...prev.margins, tileSpacing: Number(e.target.value) },
+                    }))
+                  }
+                  className="w-full accent-blue-600"
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="flex-1 space-y-2">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                      <span>Vertical Margin</span>
+                      <span className="font-mono-tabular">{settings.margins.vertical} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={settings.margins.vertical}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        onUpdateSettings((prev) => ({
+                          ...prev,
+                          margins: {
+                            ...prev.margins,
+                            vertical: val,
+                            horizontal: prev.margins.locked ? val : prev.margins.horizontal,
+                          },
+                        }));
+                      }}
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                      <span>Horizontal Margin</span>
+                      <span className="font-mono-tabular">{settings.margins.horizontal} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={settings.margins.horizontal}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        onUpdateSettings((prev) => ({
+                          ...prev,
+                          margins: {
+                            ...prev.margins,
+                            horizontal: val,
+                            vertical: prev.margins.locked ? val : prev.margins.vertical,
+                          },
+                        }));
+                      }}
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateSettings((prev) => ({
+                      ...prev,
+                      margins: {
+                        ...prev.margins,
+                        locked: !prev.margins.locked,
+                        horizontal: !prev.margins.locked ? prev.margins.vertical : prev.margins.horizontal,
+                      },
+                    }))
+                  }
+                  aria-label="Lock Margin Proportions"
+                  title="Lock Margin Proportions"
+                  className={`p-2 rounded-lg border transition-colors ${
+                    settings.margins.locked
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                  }`}
+                >
+                  {settings.margins.locked ? <Link2 className="w-4 h-4" /> : <Link2Off className="w-4 h-4" />}
+                </button>
+              </div>
+            </section>
+
+            {/* Tile Styling */}
+            <section className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Tile Appearance
+                </h2>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {applyToSelectedOnly
+                    ? selectedTiles.length > 0
+                      ? `${selectedTiles.length} tile${selectedTiles.length > 1 ? 's' : ''}`
+                      : 'Select tile'
+                    : 'All tiles'}
+                </span>
+              </div>
+
+              <label className="flex items-center justify-between gap-2 py-1.5 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  Apply to selected tiles
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-checked={applyToSelectedOnly}
+                  checked={applyToSelectedOnly}
+                  onChange={(e) => setApplyToSelectedOnly(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+              </label>
+
+              {styleControlsDisabled && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                  Select one or more tiles on the sheet to customize their style individually.
+                </p>
+              )}
+
+              <div className={`space-y-3 ${styleControlsDisabled ? 'opacity-50 pointer-events-none' : ''}`}>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                    <span>Corner Radius</span>
+                    <span className="font-mono-tabular">{activeStyle.cornerRadius} px</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Corner Radius"
+                    min={0}
+                    max={100}
+                    disabled={styleControlsDisabled}
+                    value={activeStyle.cornerRadius}
+                    onChange={(e) => updateActiveTileStyle({ cornerRadius: Number(e.target.value) })}
+                    className="w-full accent-blue-600"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                    <span>Border Width</span>
+                    <span className="font-mono-tabular">{activeStyle.borderWidth} px</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Border Width"
+                    min={0}
+                    max={16}
+                    disabled={styleControlsDisabled}
+                    value={activeStyle.borderWidth}
+                    onChange={(e) => updateActiveTileStyle({ borderWidth: Number(e.target.value) })}
+                    className="w-full accent-blue-600"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <label htmlFor="tile-border-color" className="text-xs text-slate-600 dark:text-slate-300">
+                    Border Color
+                  </label>
+                  <input
+                    id="tile-border-color"
+                    type="color"
+                    disabled={styleControlsDisabled}
+                    value={activeStyle.borderColor}
+                    onChange={(e) => updateActiveTileStyle({ borderColor: e.target.value })}
+                    className="w-7 h-7 rounded border border-slate-200 dark:border-slate-700 cursor-pointer"
+                  />
+                </div>
+
+                <label className="flex items-center justify-between py-1 cursor-pointer">
+                  <span className="text-xs text-slate-700 dark:text-slate-200">Drop Shadow</span>
+                  <input
+                    type="checkbox"
+                    aria-label="Drop Shadow"
+                    disabled={styleControlsDisabled}
+                    checked={activeStyle.shadow}
+                    onChange={(e) => updateActiveTileStyle({ shadow: e.target.checked })}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                </label>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onApplyTileStyleToAll(activeStyle)}
+                className="w-full py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                Apply to All Tiles
+              </button>
             </section>
           </>
         )}
@@ -625,13 +857,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 />
               </label>
             </section>
-          </>
-        )}
-
-        {activeTab === 'style' && (
-          <>
-            {/* Background Controls */}
-            <section className="space-y-3">
+            {/* Sheet Background */}
+            <section className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
               <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Sheet Background
               </h2>
@@ -797,178 +1024,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   Alpha transparency preserved for PNG and multi-layer TIFF exports.
                 </p>
               )}
-            </section>
-
-            {/* Margins & Spacing */}
-            <section className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-              <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                Margins &amp; Spacing
-              </h2>
-
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                  <span>Tile Spacing</span>
-                  <span className="font-mono-tabular">{settings.margins.tileSpacing} px</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={settings.margins.tileSpacing}
-                  onChange={(e) =>
-                    onUpdateSettings((prev) => ({
-                      ...prev,
-                      margins: { ...prev.margins, tileSpacing: Number(e.target.value) },
-                    }))
-                  }
-                  className="w-full accent-blue-600"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <div className="flex-1 space-y-2">
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                      <span>Vertical Margin</span>
-                      <span className="font-mono-tabular">{settings.margins.vertical} px</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={settings.margins.vertical}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        onUpdateSettings((prev) => ({
-                          ...prev,
-                          margins: {
-                            ...prev.margins,
-                            vertical: val,
-                            horizontal: prev.margins.locked ? val : prev.margins.horizontal,
-                          },
-                        }));
-                      }}
-                      className="w-full accent-blue-600"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                      <span>Horizontal Margin</span>
-                      <span className="font-mono-tabular">{settings.margins.horizontal} px</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={settings.margins.horizontal}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        onUpdateSettings((prev) => ({
-                          ...prev,
-                          margins: {
-                            ...prev.margins,
-                            horizontal: val,
-                            vertical: prev.margins.locked ? val : prev.margins.vertical,
-                          },
-                        }));
-                      }}
-                      className="w-full accent-blue-600"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateSettings((prev) => ({
-                      ...prev,
-                      margins: {
-                        ...prev.margins,
-                        locked: !prev.margins.locked,
-                        horizontal: !prev.margins.locked ? prev.margins.vertical : prev.margins.horizontal,
-                      },
-                    }))
-                  }
-                  aria-label="Lock Margin Proportions"
-                  title="Lock Margin Proportions"
-                  className={`p-2 rounded-lg border transition-colors ${
-                    settings.margins.locked
-                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-500'
-                  }`}
-                >
-                  {settings.margins.locked ? <Link2 className="w-4 h-4" /> : <Link2Off className="w-4 h-4" />}
-                </button>
-              </div>
-            </section>
-
-            {/* Tile Styling */}
-            <section className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-              <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                Tile Appearance
-              </h2>
-
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                  <span>Corner Radius</span>
-                  <span className="font-mono-tabular">{activeStyle.cornerRadius} px</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={activeStyle.cornerRadius}
-                  onChange={(e) => updateActiveTileStyle({ cornerRadius: Number(e.target.value) })}
-                  className="w-full accent-blue-600"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                  <span>Border Width</span>
-                  <span className="font-mono-tabular">{activeStyle.borderWidth} px</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={16}
-                  value={activeStyle.borderWidth}
-                  onChange={(e) => updateActiveTileStyle({ borderWidth: Number(e.target.value) })}
-                  className="w-full accent-blue-600"
-                />
-              </div>
-
-              <div className="flex items-center justify-between">
-                <label htmlFor="tile-border-color" className="text-xs text-slate-600 dark:text-slate-300">
-                  Border Color
-                </label>
-                <input
-                  id="tile-border-color"
-                  type="color"
-                  value={activeStyle.borderColor}
-                  onChange={(e) => updateActiveTileStyle({ borderColor: e.target.value })}
-                  className="w-7 h-7 rounded border border-slate-200 dark:border-slate-700 cursor-pointer"
-                />
-              </div>
-
-              <label className="flex items-center justify-between py-1 cursor-pointer">
-                <span className="text-xs text-slate-700 dark:text-slate-200">Drop Shadow</span>
-                <input
-                  type="checkbox"
-                  checked={activeStyle.shadow}
-                  onChange={(e) => updateActiveTileStyle({ shadow: e.target.checked })}
-                  className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                />
-              </label>
-
-              <button
-                type="button"
-                onClick={() => onApplyTileStyleToAll(activeStyle)}
-                className="w-full py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-              >
-                Apply to All Tiles
-              </button>
             </section>
           </>
         )}
@@ -1152,7 +1207,42 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   </button>
                 </div>
 
-                {/* Optional Label Background */}
+                {/* Vertical Orientation Toggle */}
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <span className="text-xs text-slate-700 dark:text-slate-200">Vertical Text</span>
+                    <input
+                      type="checkbox"
+                      aria-label="Vertical Text"
+                      checked={Boolean(selectedTextLayer.vertical)}
+                      onChange={(e) => {
+                        const nextVertical = e.target.checked;
+                        const sheetDims = getPaperDimensionsMm(
+                          settings.paperFormat,
+                          settings.orientation,
+                          settings.customSize,
+                          settings.dpi
+                        );
+                        const physW = selectedTextLayer.w * sheetDims.widthMm;
+                        const physH = selectedTextLayer.h * sheetDims.heightMm;
+                        const nextW = Math.max(0.06, Math.min(0.9, physH / Math.max(1, sheetDims.widthMm)));
+                        const nextH = Math.max(0.06, Math.min(0.9, physW / Math.max(1, sheetDims.heightMm)));
+                        const cx = selectedTextLayer.x + selectedTextLayer.w / 2;
+                        const cy = selectedTextLayer.y + selectedTextLayer.h / 2;
+                        onUpdateTextLayer(selectedTextLayer.id, {
+                          vertical: nextVertical,
+                          w: nextW,
+                          h: nextH,
+                          x: Math.max(0, Math.min(1 - nextW, cx - nextW / 2)),
+                          y: Math.max(0, Math.min(1 - nextH, cy - nextH / 2)),
+                        });
+                      }}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                    />
+                  </label>
+                </div>
+
+                {/* Optional Label Background & Opacity */}
                 <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
                   <label className="flex items-center justify-between cursor-pointer">
                     <span className="text-xs text-slate-700 dark:text-slate-200">Label Background</span>
@@ -1168,20 +1258,135 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     />
                   </label>
                   {selectedTextLayer.hasBackground && (
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] text-slate-500">Badge Fill</span>
-                      <input
-                        type="color"
-                        value={selectedTextLayer.backgroundColor}
-                        onChange={(e) =>
-                          onUpdateTextLayer(selectedTextLayer.id, {
-                            backgroundColor: e.target.value,
-                          })
-                        }
-                        className="w-7 h-7 rounded border border-slate-200 dark:border-slate-700 cursor-pointer"
-                      />
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-slate-500">Badge Fill</span>
+                        <input
+                          type="color"
+                          aria-label="Badge Fill Color"
+                          value={selectedTextLayer.backgroundColor}
+                          onChange={(e) =>
+                            onUpdateTextLayer(selectedTextLayer.id, {
+                              backgroundColor: e.target.value,
+                            })
+                          }
+                          className="w-7 h-7 rounded border border-slate-200 dark:border-slate-700 cursor-pointer"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>Background Opacity</span>
+                          <span className="font-mono-tabular">
+                            {selectedTextLayer.backgroundOpacity ?? 100}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background Opacity"
+                          min={0}
+                          max={100}
+                          value={selectedTextLayer.backgroundOpacity ?? 100}
+                          onChange={(e) =>
+                            onUpdateTextLayer(selectedTextLayer.id, {
+                              backgroundOpacity: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-blue-600"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>Background Corner Radius</span>
+                          <span className="font-mono-tabular">
+                            {selectedTextLayer.borderRadius ?? 0} px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Background Corner Radius"
+                          min={0}
+                          max={50}
+                          value={selectedTextLayer.borderRadius ?? 0}
+                          onChange={(e) =>
+                            onUpdateTextLayer(selectedTextLayer.id, {
+                              borderRadius: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-blue-600"
+                        />
+                      </div>
                     </div>
                   )}
+                </div>
+
+                {/* Link Text Box to Image Tile */}
+                <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="text-link-tile-select"
+                      className="text-xs font-medium text-slate-700 dark:text-slate-200"
+                    >
+                      Link to Tile
+                    </label>
+                    {selectedTextLayer.linkedTileId && (
+                      <span className="text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                        Linked
+                      </span>
+                    )}
+                  </div>
+
+                  <select
+                    id="text-link-tile-select"
+                    aria-label="Link to Image Tile"
+                    value={selectedTextLayer.linkedTileId || ''}
+                    onChange={(e) =>
+                      onUpdateTextLayer(selectedTextLayer.id, {
+                        linkedTileId: e.target.value || null,
+                      })
+                    }
+                    className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Unlinked (Free Position)</option>
+                    {tiles.map((t, idx) => {
+                      const asset = t.imageId ? assets.find((a) => a.id === t.imageId) : undefined;
+                      return (
+                        <option key={t.id} value={t.id}>
+                          {`Tile #${idx + 1}${asset ? ` — ${asset.name}` : ''}`}
+                        </option>
+                      );
+                    })}
+                  </select>
+
+                  <div className="flex items-center gap-1.5">
+                    {onToggleLinkTargetMode && (
+                      <button
+                        type="button"
+                        onClick={onToggleLinkTargetMode}
+                        disabled={tiles.length === 0}
+                        className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md border text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                          linkTargetMode
+                            ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Link className="w-3 h-3" />
+                        <span>{linkTargetMode ? 'Pick a Tile on Sheet...' : 'Link to Image'}</span>
+                      </button>
+                    )}
+
+                    {selectedTextLayer.linkedTileId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateTextLayer(selectedTextLayer.id, { linkedTileId: null })
+                        }
+                        className="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Unlink className="w-3 h-3" />
+                        <span>Unlink</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Z-Index Ordering */}

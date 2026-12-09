@@ -6,8 +6,24 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const pkgPath = path.resolve(__dirname, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const rawRepo =
+    process.env.GITHUB_REPOSITORY ||
+    (typeof pkg.repository === 'string'
+      ? pkg.repository
+      : pkg.repository?.url || '');
+  const normalizedRepo = String(rawRepo)
+    .replace(/^.*github\.com[:/]/i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+
   return {
     base: './',
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version || '1.0.0'),
+      __GITHUB_REPO__: JSON.stringify(normalizedRepo),
+    },
     plugins: [
       react(),
       tailwindcss(),

@@ -9,8 +9,10 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   ImagePlus,
+  Link as LinkIcon,
   Lock,
   Maximize2,
+  Move,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -26,6 +28,7 @@ import type {
   TextLayer,
   Tile,
   TileImageTransform,
+  TileStyle,
   WatermarkConfig,
 } from '../types/tessera';
 import {
@@ -34,9 +37,16 @@ import {
   computeWatermarkRect,
   getPaperDimensionsMm,
   getSheetPixelDimensions,
+  hexToRgba,
   isWatermarkVisibleOnPage,
 } from '../engine/paperMetrics';
-import { computeSafeArea, computeSmartGuides, reflowOnTileResize } from '../engine/layoutEngine';
+import {
+  computeResizeSmartGuides,
+  computeSafeArea,
+  computeSmartGuides,
+  reflowOnTileResize,
+  resolveTileStyle,
+} from '../engine/layoutEngine';
 
 export type ZoomPreset = 'fit' | 0.5 | 1 | 2;
 const GHOST_OVERFLOW_PAD = 220;
@@ -49,10 +59,12 @@ export function renderEditTileGhostCanvas(
     sheetW: number;
     sheetH: number;
     effectiveZoom: number;
+    defaultStyle?: TileStyle;
     pad?: number;
   }
 ) {
-  const { tile, img, sheetW, sheetH, effectiveZoom, pad = GHOST_OVERFLOW_PAD } = params;
+  const { tile, img, sheetW, sheetH, effectiveZoom, defaultStyle, pad = GHOST_OVERFLOW_PAD } = params;
+  const effStyle = defaultStyle ? resolveTileStyle(tile, defaultStyle) : tile.style;
   const canvasW = sheetW + pad * 2;
   const canvasH = sheetH + pad * 2;
   ctx.clearRect(0, 0, canvasW, canvasH);
@@ -77,7 +89,7 @@ export function renderEditTileGhostCanvas(
       ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
       ctx.closePath();
     } else {
-      const r = Math.max(0, Math.min(tile.style.cornerRadius * effectiveZoom, Math.min(w, h) / 2));
+      const r = Math.max(0, Math.min(effStyle.cornerRadius * effectiveZoom, Math.min(w, h) / 2));
       ctx.beginPath();
       if (r <= 0) {
         ctx.rect(x, y, w, h);
@@ -128,11 +140,11 @@ export function renderEditTileGhostCanvas(
   ctx.restore();
 
   // Tile configured border (if any)
-  if (tile.style.borderWidth > 0) {
+  if (effStyle.borderWidth > 0) {
     ctx.save();
     buildTileMaskPath();
-    ctx.strokeStyle = tile.style.borderColor || '#ffffff';
-    ctx.lineWidth = tile.style.borderWidth * effectiveZoom;
+    ctx.strokeStyle = effStyle.borderColor || '#ffffff';
+    ctx.lineWidth = effStyle.borderWidth * effectiveZoom;
     ctx.stroke();
     ctx.restore();
   }
@@ -158,6 +170,8 @@ interface WorkspaceCanvasProps {
   selectedTileIds: string[];
   selectedTextId: string | null;
   editTileMode: boolean;
+  linkTargetMode?: boolean;
+  onPickTileForTextLink?: (tileId: string) => void;
   onSelectTiles: (ids: string[], append?: boolean) => void;
   onSelectText: (id: string | null) => void;
   onToggleEditTileMode: (active?: boolean) => void;
@@ -181,6 +195,8 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   selectedTileIds,
   selectedTextId,
   editTileMode,
+  linkTargetMode = false,
+  onPickTileForTextLink,
   onSelectTiles,
   onSelectText,
   onToggleEditTileMode,
@@ -358,9 +374,10 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       sheetW,
       sheetH,
       effectiveZoom,
+      defaultStyle: settings.defaultTileStyle,
       pad: GHOST_OVERFLOW_PAD,
     });
-  }, [activeEditTile, activeEditAsset?.src, loadedEditImage, sheetW, sheetH, effectiveZoom]);
+  }, [activeEditTile, activeEditAsset?.src, loadedEditImage, sheetW, sheetH, effectiveZoom, settings.defaultTileStyle]);
 
   const selectZoomPreset = (preset: ZoomPreset) => {
     setZoomMode(preset);
@@ -513,10 +530,74 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     return { background: `linear-gradient(${bg.gradientAngle}deg, ${stops})` };
   }, [settings.background]);
 
-  // Tile mouse interactions (Drag to Swap OR Edit Tile Pan)
+  const snapEnabled = settings.snapEnabled !== false;
+  const snapThreshold = Math.min(0.028, 7 / Math.max(200, Math.min(sheetW, sheetH)));
+
+  // Direct tile position drag (via Move tile handle or Alt+Drag) with magnetic alignment snap
+  const handleTileMoveStart = (e: React.MouseEvent, tile: Tile) => {
+    if (spacePressed || e.button !== 0 || tile.lockPosition) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = tile.x;
+    const origY = tile.y;
+    let latestTiles = page.tiles;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 2) moved = true;
+      const dx = (ev.clientX - startX) / sheetW;
+      const dy = (ev.clientY - startY) / sheetH;
+      const rawX = Math.max(0, Math.min(1 - tile.w, origX + dx));
+      const rawY = Math.max(0, Math.min(1 - tile.h, origY + dy));
+
+      let nextX = rawX;
+      let nextY = rawY;
+      if (snapEnabled) {
+        const { snapped, guides } = computeSmartGuides({
+          activeId: tile.id,
+          bounds: { x: rawX, y: rawY, w: tile.w, h: tile.h },
+          tiles: page.tiles,
+          textLayers: page.textLayers,
+          safeArea,
+          threshold: snapThreshold,
+        });
+        nextX = Math.max(0, Math.min(1 - tile.w, snapped.x));
+        nextY = Math.max(0, Math.min(1 - tile.h, snapped.y));
+        setSmartGuides(guides);
+      } else {
+        setSmartGuides([]);
+      }
+
+      latestTiles = page.tiles.map((t) => (t.id === tile.id ? { ...t, x: nextX, y: nextY } : t));
+      onUpdateTiles(latestTiles, false);
+    };
+
+    const onUp = () => {
+      setSmartGuides([]);
+      if (moved) {
+        onUpdateTiles(latestTiles, true);
+      }
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Tile mouse interactions (Link pick, Alt+Drag move, Drag to Swap OR Move, Edit Tile Pan)
   const handleTileMouseDown = (e: React.MouseEvent, tile: Tile) => {
     if (spacePressed || e.button === 1) return;
     e.stopPropagation();
+
+    if (linkTargetMode) {
+      e.preventDefault();
+      onPickTileForTextLink?.(tile.id);
+      return;
+    }
 
     const append = e.shiftKey;
     if (!selectedTileIds.includes(tile.id) || append) {
@@ -558,11 +639,20 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
 
     if (tile.lockPosition) return;
 
-    // Drag to swap with another tile
+    if (e.altKey) {
+      handleTileMoveStart(e, tile);
+      return;
+    }
+
+    // Drag to swap onto another tile, or move freely if released on empty canvas area
     const startX = e.clientX;
     const startY = e.clientY;
+    const origX = tile.x;
+    const origY = tile.y;
     let currentTarget: string | null = null;
     let moved = false;
+    let lastRawX = origX;
+    let lastRawY = origY;
 
     const onMove = (ev: MouseEvent) => {
       if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 6) {
@@ -575,6 +665,8 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       const rect = sheetEl.getBoundingClientRect();
       const nx = (ev.clientX - rect.left) / rect.width;
       const ny = (ev.clientY - rect.top) / rect.height;
+      lastRawX = Math.max(0, Math.min(1 - tile.w, origX + (ev.clientX - startX) / sheetW));
+      lastRawY = Math.max(0, Math.min(1 - tile.h, origY + (ev.clientY - startY) / sheetH));
 
       const hit = page.tiles.find(
         (cand) =>
@@ -588,20 +680,41 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       currentTarget = hit ? hit.id : null;
       setSwapTargetId(currentTarget);
 
-      // Show smart guides relative to dragged pointer
-      const { guides } = computeSmartGuides({
-        activeId: tile.id,
-        bounds: { x: nx - tile.w / 2, y: ny - tile.h / 2, w: tile.w, h: tile.h },
-        tiles: page.tiles,
-        textLayers: page.textLayers,
-        safeArea,
-      });
-      setSmartGuides(guides);
+      if (snapEnabled) {
+        const { guides } = computeSmartGuides({
+          activeId: tile.id,
+          bounds: { x: lastRawX, y: lastRawY, w: tile.w, h: tile.h },
+          tiles: page.tiles,
+          textLayers: page.textLayers,
+          safeArea,
+        });
+        setSmartGuides(guides);
+      } else {
+        setSmartGuides([]);
+      }
     };
 
     const onUp = () => {
       if (currentTarget) {
         onSwapTiles(tile.id, currentTarget);
+      } else if (moved) {
+        let nextX = lastRawX;
+        let nextY = lastRawY;
+        if (snapEnabled) {
+          const { snapped } = computeSmartGuides({
+            activeId: tile.id,
+            bounds: { x: lastRawX, y: lastRawY, w: tile.w, h: tile.h },
+            tiles: page.tiles,
+            textLayers: page.textLayers,
+            safeArea,
+          });
+          nextX = Math.max(0, Math.min(1 - tile.w, snapped.x));
+          nextY = Math.max(0, Math.min(1 - tile.h, snapped.y));
+        }
+        const nextTiles = page.tiles.map((t) =>
+          t.id === tile.id ? { ...t, x: nextX, y: nextY } : t
+        );
+        onUpdateTiles(nextTiles, true);
       }
       setSwapTargetId(null);
       setSmartGuides([]);
@@ -613,7 +726,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     window.addEventListener('mouseup', onUp);
   };
 
-  // Resize handle drag with Lock Aspect Ratio + Reflow + Smart Guides
+  // Resize handle drag with Lock Aspect Ratio + Reflow + Smart Guides (Edges + Equal Size)
   const handleTileResizeStart = (e: React.MouseEvent, tile: Tile, handle: ResizeHandle) => {
     e.stopPropagation();
     e.preventDefault();
@@ -655,19 +768,34 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
         }
       }
 
-      const { snapped, guides } = computeSmartGuides({
-        activeId: tile.id,
-        bounds: { x: nx, y: ny, w: nw, h: nh },
-        tiles: page.tiles,
-        textLayers: page.textLayers,
-        safeArea,
-      });
-      setSmartGuides(guides);
+      if (snapEnabled) {
+        const { snapped, guides } = computeResizeSmartGuides({
+          activeId: tile.id,
+          handle,
+          bounds: { x: nx, y: ny, w: nw, h: nh },
+          origBounds: orig,
+          tiles: page.tiles,
+          textLayers: page.textLayers,
+          safeArea,
+          lockAspectRatio: tile.lockAspectRatio,
+          origPhysRatio,
+          sheetW,
+          sheetH,
+          threshold: snapThreshold,
+        });
+        nx = snapped.x;
+        ny = snapped.y;
+        nw = snapped.w;
+        nh = snapped.h;
+        setSmartGuides(guides);
+      } else {
+        setSmartGuides([]);
+      }
 
       latestTiles = reflowOnTileResize(
         page.tiles,
         tile.id,
-        { x: snapped.x, y: snapped.y, w: nw, h: nh },
+        { x: nx, y: ny, w: nw, h: nh },
         safeArea.gapX,
         safeArea.gapY
       );
@@ -704,15 +832,23 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       const rawX = Math.max(0, Math.min(1 - layer.w, origX + dx));
       const rawY = Math.max(0, Math.min(1 - layer.h, origY + dy));
 
-      const { snapped, guides } = computeSmartGuides({
-        activeId: layer.id,
-        bounds: { x: rawX, y: rawY, w: layer.w, h: layer.h },
-        tiles: page.tiles,
-        textLayers: page.textLayers,
-        safeArea,
-      });
-      setSmartGuides(guides);
-      latestPatch = { x: snapped.x, y: snapped.y };
+      if (snapEnabled) {
+        const { snapped, guides } = computeSmartGuides({
+          activeId: layer.id,
+          bounds: { x: rawX, y: rawY, w: layer.w, h: layer.h },
+          tiles: page.tiles,
+          textLayers: page.textLayers,
+          safeArea,
+        });
+        setSmartGuides(guides);
+        latestPatch = {
+          x: Math.max(0, Math.min(1 - layer.w, snapped.x)),
+          y: Math.max(0, Math.min(1 - layer.h, snapped.y)),
+        };
+      } else {
+        setSmartGuides([]);
+        latestPatch = { x: rawX, y: rawY };
+      }
       onUpdateTextLayer(layer.id, latestPatch, false);
     };
 
@@ -803,11 +939,16 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       const isSelected = selectedTextId === layer.id;
       const isEditing = editingTextId === layer.id;
       const scaledFontSize = Math.max(8, layer.fontSize * effectiveZoom);
+      const isVertical = Boolean(layer.vertical);
+      const resolvedBg = layer.hasBackground
+        ? hexToRgba(layer.backgroundColor || '#ffffff', layer.backgroundOpacity ?? 100)
+        : 'transparent';
 
       return (
         <div
           key={layer.id}
           data-text-item="true"
+          data-testid={`text-layer-${layer.id}`}
           onMouseDown={(e) => handleTextMouseDown(e, layer)}
           onDoubleClick={(e) => {
             e.stopPropagation();
@@ -819,10 +960,13 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
             width: `${layer.w * 100}%`,
             height: `${layer.h * 100}%`,
             zIndex: layer.zOrder === 'above-tiles' ? 30 : 5,
-            backgroundColor: layer.hasBackground ? layer.backgroundColor : 'transparent',
-            borderRadius: layer.hasBackground ? `${6 * effectiveZoom}px` : undefined,
+            backgroundColor: resolvedBg,
+            borderRadius: layer.hasBackground
+              ? `${(layer.borderRadius ?? 0) * effectiveZoom}px`
+              : undefined,
+            writingMode: isVertical ? 'vertical-rl' : undefined,
           }}
-          className={`absolute flex items-center px-2 cursor-move select-none ${
+          className={`absolute flex items-center justify-center p-2 cursor-move select-none ${
             isSelected ? 'ring-2 ring-blue-500 ring-offset-1' : 'hover:ring-1 hover:ring-blue-400/60'
           }`}
         >
@@ -842,6 +986,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                 fontWeight: layer.bold ? 700 : 400,
                 fontStyle: layer.italic ? 'italic' : 'normal',
                 textAlign: layer.align,
+                writingMode: isVertical ? 'vertical-rl' : undefined,
               }}
               className="w-full h-full bg-transparent resize-none focus:outline-none leading-tight"
             />
@@ -854,10 +999,23 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                 fontWeight: layer.bold ? 700 : 400,
                 fontStyle: layer.italic ? 'italic' : 'normal',
                 textAlign: layer.align,
+                writingMode: isVertical ? 'vertical-rl' : undefined,
               }}
-              className="w-full whitespace-pre-wrap break-words leading-tight pointer-events-none"
+              className={`${
+                isVertical ? 'h-full' : 'w-full'
+              } whitespace-pre-wrap break-words leading-tight pointer-events-none`}
             >
               {layer.text}
+            </div>
+          )}
+
+          {layer.linkedTileId && (
+            <div
+              title="Linked to Image Tile"
+              aria-hidden="true"
+              className="absolute -top-2 -left-2 w-4 h-4 rounded bg-blue-600 text-white flex items-center justify-center shadow pointer-events-none"
+            >
+              <LinkIcon className="w-2.5 h-2.5" />
             </div>
           )}
 
@@ -873,7 +1031,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedTextId, editingTextId, effectiveZoom, sheetW, sheetH, page.tiles, page.textLayers]
+    [selectedTextId, editingTextId, effectiveZoom, sheetW, sheetH, page.tiles, page.textLayers, snapEnabled]
   );
 
   return (
@@ -947,6 +1105,16 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Click-to-Link Target Mode Banner */}
+      {linkTargetMode && (
+        <div
+          role="status"
+          className="absolute top-12 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold shadow-lg pointer-events-none"
+        >
+          Click any image tile on the sheet to link selected text
+        </div>
+      )}
 
       {/* Contextual Floating Edit Tile Bar */}
       {activeEditTile && (
@@ -1256,8 +1424,9 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                 settings.customSize
               );
 
-              const borderPx = tile.style.borderWidth * effectiveZoom;
-              const radiusPx = tile.shape === 'circle' ? 99999 : tile.style.cornerRadius * effectiveZoom;
+              const effStyle = resolveTileStyle(tile, settings.defaultTileStyle);
+              const borderPx = effStyle.borderWidth * effectiveZoom;
+              const radiusPx = tile.shape === 'circle' ? 99999 : effStyle.cornerRadius * effectiveZoom;
               const imgFitClass =
                 tile.transform.fitMode === 'fill' ? 'object-cover' : 'object-contain';
 
@@ -1289,12 +1458,16 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                     width: `${tile.w * 100}%`,
                     height: `${tile.h * 100}%`,
                     borderRadius: `${radiusPx}px`,
-                    border: borderPx > 0 ? `${borderPx}px solid ${tile.style.borderColor}` : undefined,
-                    boxShadow: tile.style.shadow ? '0 10px 24px -6px rgba(15, 23, 42, 0.28)' : undefined,
+                    border: borderPx > 0 ? `${borderPx}px solid ${effStyle.borderColor}` : undefined,
+                    boxShadow: effStyle.shadow ? '0 10px 24px -6px rgba(15, 23, 42, 0.28)' : undefined,
                     zIndex: isSelected ? 20 : 10,
                   }}
                   className={`group absolute overflow-hidden transition-shadow ${
-                    tile.lockPosition ? 'ring-2 ring-red-500 cursor-not-allowed' : 'cursor-pointer'
+                    linkTargetMode
+                      ? 'cursor-crosshair hover:ring-2 hover:ring-emerald-500'
+                      : tile.lockPosition
+                        ? 'ring-2 ring-red-500 cursor-not-allowed'
+                        : 'cursor-pointer'
                   } ${
                     isSelected && !tile.lockPosition
                       ? 'ring-2 ring-blue-600 ring-offset-1'
@@ -1385,9 +1558,19 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                     </div>
                   )}
 
-                  {/* Resize Handles on single-selected unlocked tile */}
-                  {isSelected && selectedTileIds.length === 1 && !tile.lockPosition && !editTileMode && (
+                  {/* Move & Resize Handles on single-selected unlocked tile */}
+                  {isSelected && selectedTileIds.length === 1 && !tile.lockPosition && !editTileMode && !linkTargetMode && (
                     <>
+                      <button
+                        type="button"
+                        aria-label="Move tile"
+                        title="Drag to move tile (or Alt+Drag)"
+                        onMouseDown={(e) => handleTileMoveStart(e, tile)}
+                        className="absolute top-1.5 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] font-medium z-30 shadow cursor-move hover:bg-blue-700"
+                      >
+                        <Move className="w-3 h-3" />
+                      </button>
+
                       {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as ResizeHandle[]).map((h) => {
                         const posClass =
                           h === 'nw'
@@ -1453,11 +1636,43 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
               );
             })()}
 
-            {/* Smart Guides Overlay */}
-            {smartGuides.map((g, idx) =>
-              g.axis === 'x' ? (
+            {/* Smart Guides Overlay (Alignment Rulers & Size-Match Indicators) */}
+            {smartGuides.map((g, idx) => {
+              if (g.kind === 'size-match' && g.activeRect && g.matchRect) {
+                const isWidthMatch = g.axis === 'x';
+                return (
+                  <React.Fragment key={idx}>
+                    {[g.activeRect, g.matchRect].map((rect, rIdx) => (
+                      <div
+                        key={rIdx}
+                        data-testid={rIdx === 0 ? 'size-match-guide' : undefined}
+                        aria-hidden="true"
+                        style={{
+                          left: `${rect.x * 100}%`,
+                          top: `${rect.y * 100}%`,
+                          width: `${rect.w * 100}%`,
+                          height: `${rect.h * 100}%`,
+                        }}
+                        className="absolute z-40 pointer-events-none ring-2 ring-emerald-500/80"
+                      >
+                        <div
+                          className={`absolute ${
+                            isWidthMatch
+                              ? '-bottom-3.5 left-1/2 -translate-x-1/2'
+                              : 'top-1/2 -right-3.5 -translate-y-1/2'
+                          } px-1 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-mono-tabular font-semibold shadow whitespace-nowrap`}
+                        >
+                          {g.label || (isWidthMatch ? 'W =' : 'H =')}
+                        </div>
+                      </div>
+                    ))}
+                  </React.Fragment>
+                );
+              }
+              return g.axis === 'x' ? (
                 <div
                   key={idx}
+                  data-testid="snap-guide-x"
                   aria-hidden="true"
                   style={{ left: `${g.position * 100}%` }}
                   className="absolute top-0 bottom-0 w-px bg-fuchsia-500 z-40 pointer-events-none"
@@ -1465,12 +1680,13 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
               ) : (
                 <div
                   key={idx}
+                  data-testid="snap-guide-y"
                   aria-hidden="true"
                   style={{ top: `${g.position * 100}%` }}
                   className="absolute left-0 right-0 h-px bg-fuchsia-500 z-40 pointer-events-none"
                 />
-              )
-            )}
+              );
+            })}
           </div>
 
           {/* Edit Tile Ghost Crop Overlay (uncropped photo at 0.35 alpha outside frame, 1.0 alpha inside mask) */}

@@ -104,6 +104,7 @@ export function createSettingsFromDefaults(defaults: AppDefaults): ProjectSettin
       opacityPercent: 75,
       applyToAllPages: true,
     },
+    snapEnabled: true,
   };
 }
 

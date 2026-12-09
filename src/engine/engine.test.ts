@@ -8,13 +8,18 @@ import {
   computeTileImageDrawBox,
   isWatermarkVisibleOnPage,
   computeWatermarkRect,
+  hexToRgba,
 } from './paperMetrics';
 import {
+  adjustTilesForSpacing,
   generateLayoutTiles,
   randomizeTileAssignments,
   reflowOnTileResize,
+  computeResizeSmartGuides,
   computeSmartGuides,
   computeSafeArea,
+  resolveTileStyle,
+  syncLinkedTextLayers,
   DEFAULT_TILE_STYLE,
   DEFAULT_TILE_TRANSFORM,
 } from './layoutEngine';
@@ -25,7 +30,13 @@ import {
   createSettingsFromDefaults,
   DEFAULT_APP_DEFAULTS,
 } from './projectManager';
-import type { ImageAsset, LayoutMode, ProjectDocument, Tile } from '../types/tessera';
+import {
+  formatTransferBytes,
+  isNewerVersion,
+  normalizeReleaseNotesText,
+  resolveGitHubReleasesUrl,
+} from './updaterHelpers';
+import type { ImageAsset, LayoutMode, ProjectDocument, TextLayer, Tile } from '../types/tessera';
 
 const SAMPLE_ASSETS: ImageAsset[] = [
   { id: 'img-1', name: 'alpine.jpg', src: 'data:image/jpeg;base64,AAA', naturalWidth: 1200, naturalHeight: 1600 },
@@ -93,12 +104,14 @@ test('low resolution warning triggers when tile pixel demand exceeds native reso
   assert.equal(okResult.isLowRes, false);
 });
 
-test('all 6 layout engines produce exact tile count within printable safe area', () => {
+test('all 8 layout engines produce exact tile count within printable safe area', () => {
   const modes: LayoutMode[] = [
     'all-square',
     'all-circle',
     'vertical-rect',
     'horizontal-rect',
+    'two-columns',
+    'center-frame',
     'adaptive-ratio',
     'hierarchical-mosaic',
   ];
@@ -406,3 +419,344 @@ test('computeTileImageDrawBox computes uncropped overflow dimensions for fill, f
   assert.equal(rotBox.rawW, 400);
   assert.equal(rotBox.rawH, 200);
 });
+
+test('resolveTileStyle prioritizes per-tile styleOverride over global defaultStyle and preserves across layouts', () => {
+  const globalStyle = {
+    cornerRadius: 4,
+    borderWidth: 2,
+    borderColor: '#ffffff',
+    shadow: false,
+  };
+
+  // Un-overridden tile inherits all global defaults
+  const plainTile: Tile = {
+    id: 'tile-1',
+    imageId: 'a1',
+    x: 0,
+    y: 0,
+    w: 0.5,
+    h: 0.5,
+    shape: 'rect',
+    lockPosition: false,
+    lockAspectRatio: false,
+    style: { ...globalStyle },
+    transform: { ...DEFAULT_TILE_TRANSFORM },
+  };
+  assert.deepEqual(resolveTileStyle(plainTile, globalStyle), globalStyle);
+
+  // Tile with selective override keeps overridden fields while non-overridden fields track globalStyle
+  const customTile: Tile = {
+    ...plainTile,
+    id: 'tile-2',
+    imageId: 'a2',
+    styleOverride: { cornerRadius: 36, borderColor: '#ef4444', shadow: true },
+  };
+  assert.deepEqual(resolveTileStyle(customTile, globalStyle), {
+    cornerRadius: 36,
+    borderWidth: 2,
+    borderColor: '#ef4444',
+    shadow: true,
+  });
+
+  // Changing global defaults updates non-overridden borderWidth while preserving tile-2 overrides
+  const nextGlobalStyle = { ...globalStyle, borderWidth: 8, cornerRadius: 12 };
+  assert.deepEqual(resolveTileStyle(plainTile, nextGlobalStyle), nextGlobalStyle);
+  assert.deepEqual(resolveTileStyle(customTile, nextGlobalStyle), {
+    cornerRadius: 36,
+    borderWidth: 8,
+    borderColor: '#ef4444',
+    shadow: true,
+  });
+
+  // Switching layouts preserves customTile.styleOverride and re-resolves style
+  const regenerated = generateLayoutTiles({
+    photoIds: ['a1', 'a2'],
+    assets: SAMPLE_ASSETS,
+    layoutMode: 'vertical-rect',
+    paperFormat: 'A4',
+    orientation: 'portrait',
+    margins: { vertical: 20, horizontal: 20, tileSpacing: 10, locked: true },
+    defaultStyle: nextGlobalStyle,
+    existingTiles: [plainTile, customTile],
+  });
+  const t1 = regenerated.find((t) => t.imageId === 'a1')!;
+  const t2 = regenerated.find((t) => t.imageId === 'a2')!;
+  assert.equal(t1.styleOverride, undefined);
+  assert.deepEqual(t1.style, nextGlobalStyle);
+  assert.deepEqual(t2.styleOverride, { cornerRadius: 36, borderColor: '#ef4444', shadow: true });
+  assert.equal(t2.style.cornerRadius, 36);
+  assert.equal(t2.style.borderWidth, 8);
+  assert.equal(t2.style.borderColor, '#ef4444');
+  assert.equal(t2.style.shadow, true);
+});
+
+test('two-columns balances tiles across two vertical columns honoring tileSpacing', () => {
+  const margins = { vertical: 20, horizontal: 20, tileSpacing: 18, locked: true };
+  const safe = computeSafeArea('A4', 'portrait', margins);
+  const photoIds = SAMPLE_ASSETS.map((a) => a.id); // 5 items -> 3 left, 2 right
+
+  const tiles = generateLayoutTiles({
+    photoIds,
+    assets: SAMPLE_ASSETS,
+    layoutMode: 'two-columns',
+    paperFormat: 'A4',
+    orientation: 'portrait',
+    margins,
+    defaultStyle: DEFAULT_TILE_STYLE,
+  });
+
+  assert.equal(tiles.length, 5);
+  const leftCol = tiles.filter((t) => Math.abs(t.x - safe.x) < 1e-6);
+  const rightCol = tiles.filter((t) => Math.abs(t.x - (safe.x + t.w + safe.gapX)) < 1e-6);
+  assert.equal(leftCol.length, 3);
+  assert.equal(rightCol.length, 2);
+  // Both columns span exact safe height edge-to-edge
+  assert.ok(Math.abs(leftCol[0].y - safe.y) < 1e-6);
+  assert.ok(Math.abs(leftCol[2].y + leftCol[2].h - (safe.y + safe.h)) < 1e-6);
+  assert.ok(Math.abs(rightCol[0].y - safe.y) < 1e-6);
+  assert.ok(Math.abs(rightCol[1].y + rightCol[1].h - (safe.y + safe.h)) < 1e-6);
+  // Exact horizontal gapX between columns
+  assert.ok(Math.abs(rightCol[0].x - (leftCol[0].x + leftCol[0].w) - safe.gapX) < 1e-6);
+});
+
+test('center-frame places first image at sheet center and arranges others around rectangular perimeter', () => {
+  const margins = { vertical: 20, horizontal: 20, tileSpacing: 16, locked: true };
+  const safe = computeSafeArea('A4', 'portrait', margins);
+  const nineAssets: ImageAsset[] = Array.from({ length: 9 }, (_, i) => ({
+    id: `cf-${i}`,
+    name: `p-${i}.jpg`,
+    src: 'data:image/jpeg;base64,AAA',
+    naturalWidth: 1200,
+    naturalHeight: 1200,
+  }));
+
+  const tiles = generateLayoutTiles({
+    photoIds: nineAssets.map((a) => a.id),
+    assets: nineAssets,
+    layoutMode: 'center-frame',
+    paperFormat: 'A4',
+    orientation: 'portrait',
+    margins,
+    defaultStyle: DEFAULT_TILE_STYLE,
+  });
+
+  assert.equal(tiles.length, 9);
+  const hero = tiles[0];
+  assert.equal(hero.imageId, 'cf-0');
+  // Hero center matches sheet center (0.5, 0.5)
+  assert.ok(Math.abs(hero.x + hero.w / 2 - 0.5) < 1e-6);
+  assert.ok(Math.abs(hero.y + hero.h / 2 - 0.5) < 1e-6);
+
+  // None of the perimeter tiles overlap the center hero tile
+  for (let i = 1; i < tiles.length; i++) {
+    const p = tiles[i];
+    const noOverlapX = p.x + p.w <= hero.x - safe.gapX + 1e-5 || p.x >= hero.x + hero.w + safe.gapX - 1e-5;
+    const noOverlapY = p.y + p.h <= hero.y - safe.gapY + 1e-5 || p.y >= hero.y + hero.h + safe.gapY - 1e-5;
+    assert.ok(noOverlapX || noOverlapY, `Perimeter tile ${i} must not overlap center frame`);
+    assert.ok(p.x >= safe.x - 1e-6 && p.x + p.w <= safe.x + safe.w + 1e-6);
+    assert.ok(p.y >= safe.y - 1e-6 && p.y + p.h <= safe.y + safe.h + 1e-6);
+  }
+});
+
+test('adjustTilesForSpacing updates gaps without resetting manually moved or resized tiles', () => {
+  const margins16 = { vertical: 20, horizontal: 20, tileSpacing: 16, locked: true };
+  const margins40 = { vertical: 20, horizontal: 20, tileSpacing: 40, locked: true };
+  const safe16 = computeSafeArea('A4', 'portrait', margins16);
+  const safe40 = computeSafeArea('A4', 'portrait', margins40);
+
+  // Start with 2 columns, then manually move/resize tile 0 into a custom position & aspect
+  const baseTiles = generateLayoutTiles({
+    photoIds: ['img-1', 'img-2'],
+    assets: SAMPLE_ASSETS,
+    layoutMode: 'two-columns',
+    paperFormat: 'A4',
+    orientation: 'portrait',
+    margins: margins16,
+    defaultStyle: DEFAULT_TILE_STYLE,
+  });
+
+  const customMoved: Tile[] = [
+    { ...baseTiles[0], x: 0.14, y: 0.22, w: 0.36, h: 0.28 },
+    { ...baseTiles[1], x: 0.14 + 0.36 + safe16.gapX, y: 0.22, w: 0.3, h: 0.45 },
+  ];
+  const origCenter0X = customMoved[0].x + customMoved[0].w / 2;
+  const origCenter0Y = customMoved[0].y + customMoved[0].h / 2;
+
+  const adjusted = adjustTilesForSpacing(customMoved, safe16, safe40);
+  // Tile 0 keeps its custom manual center instead of snapping back to safe.x / full height
+  assert.ok(Math.abs(adjusted[0].x + adjusted[0].w / 2 - origCenter0X) < 1e-6);
+  assert.ok(Math.abs(adjusted[0].y + adjusted[0].h / 2 - origCenter0Y) < 1e-6);
+  assert.ok(adjusted[0].h < 0.3, 'Custom manual height must NOT reset to full column height');
+
+  // Gap between tile 0 and adjacent tile 1 updates to exact safe40.gapX
+  const actualGap = adjusted[1].x - (adjusted[0].x + adjusted[0].w);
+  assert.ok(Math.abs(actualGap - safe40.gapX) < 1e-6);
+
+  // Adjusting spacing back to 16px restores exact original custom geometry
+  const restored = adjustTilesForSpacing(adjusted, safe40, safe16);
+  assert.ok(Math.abs(restored[0].x - customMoved[0].x) < 1e-6);
+  assert.ok(Math.abs(restored[0].w - customMoved[0].w) < 1e-6);
+});
+
+test('syncLinkedTextLayers shifts linked text by exact tile delta and unlinks if tile removed', () => {
+  const prevTiles: Tile[] = [
+    {
+      id: 't1',
+      imageId: 'img-1',
+      x: 0.1,
+      y: 0.15,
+      w: 0.3,
+      h: 0.3,
+      shape: 'rect',
+      lockPosition: false,
+      lockAspectRatio: false,
+      style: DEFAULT_TILE_STYLE,
+      transform: DEFAULT_TILE_TRANSFORM,
+    },
+    {
+      id: 't2',
+      imageId: 'img-2',
+      x: 0.5,
+      y: 0.15,
+      w: 0.3,
+      h: 0.3,
+      shape: 'rect',
+      lockPosition: false,
+      lockAspectRatio: false,
+      style: DEFAULT_TILE_STYLE,
+      transform: DEFAULT_TILE_TRANSFORM,
+    },
+  ];
+  const nextTiles: Tile[] = [
+    { ...prevTiles[0], x: 0.25, y: 0.3 }, // moved +0.15, +0.15
+  ]; // t2 removed
+
+  const textLayers: TextLayer[] = [
+    {
+      id: 'txt-linked',
+      text: 'Caption',
+      x: 0.12,
+      y: 0.46,
+      w: 0.25,
+      h: 0.08,
+      fontFamily: 'Plus Jakarta Sans',
+      fontSize: 24,
+      color: '#0f172a',
+      bold: true,
+      italic: false,
+      align: 'center',
+      hasBackground: true,
+      backgroundColor: '#ffffff',
+      backgroundOpacity: 40,
+      vertical: false,
+      linkedTileId: 't1',
+      zOrder: 'above-tiles',
+    },
+    {
+      id: 'txt-orphan',
+      text: 'Removed Target',
+      x: 0.52,
+      y: 0.46,
+      w: 0.25,
+      h: 0.08,
+      fontFamily: 'Plus Jakarta Sans',
+      fontSize: 24,
+      color: '#0f172a',
+      bold: false,
+      italic: false,
+      align: 'center',
+      hasBackground: false,
+      backgroundColor: '#ffffff',
+      linkedTileId: 't2',
+      zOrder: 'above-tiles',
+    },
+  ];
+
+  const synced = syncLinkedTextLayers(prevTiles, nextTiles, textLayers);
+  assert.ok(Math.abs(synced[0].x - (0.12 + 0.15)) < 1e-6);
+  assert.ok(Math.abs(synced[0].y - (0.46 + 0.15)) < 1e-6);
+  assert.equal(synced[0].linkedTileId, 't1');
+  assert.equal(synced[1].linkedTileId, null, 'Text linked to deleted tile must unlink cleanly');
+});
+
+test('hexToRgba computes background-only alpha from opacity percentage', () => {
+  assert.equal(hexToRgba('#ffffff', 100), 'rgba(255, 255, 255, 1)');
+  assert.equal(hexToRgba('#0f172a', 40), 'rgba(15, 23, 42, 0.4)');
+  assert.equal(hexToRgba('#ff0000', 0), 'rgba(255, 0, 0, 0)');
+  assert.equal(hexToRgba('#0f0', 50), 'rgba(0, 255, 0, 0.5)');
+});
+
+test('computeResizeSmartGuides snaps actively dragged edge and detects equal width/height matches', () => {
+  const safe = computeSafeArea('A4', 'portrait', { vertical: 20, horizontal: 20, tileSpacing: 16, locked: true });
+  const peer: Tile = {
+    id: 'peer',
+    imageId: 'img-2',
+    x: 0.55,
+    y: 0.1,
+    w: 0.32,
+    h: 0.28,
+    shape: 'rect',
+    lockPosition: false,
+    lockAspectRatio: false,
+    style: DEFAULT_TILE_STYLE,
+    transform: DEFAULT_TILE_TRANSFORM,
+  };
+  const active: Tile = {
+    id: 'active',
+    imageId: 'img-1',
+    x: 0.1,
+    y: 0.1,
+    w: 0.2,
+    h: 0.2,
+    shape: 'rect',
+    lockPosition: false,
+    lockAspectRatio: false,
+    style: DEFAULT_TILE_STYLE,
+    transform: DEFAULT_TILE_TRANSFORM,
+  };
+
+  // Dragging 'se' corner so w = 0.315 (near peer.w = 0.32) and h = 0.276 (near peer.h = 0.28)
+  const { snapped, guides } = computeResizeSmartGuides({
+    activeId: 'active',
+    handle: 'se',
+    bounds: { x: 0.1, y: 0.1, w: 0.315, h: 0.276 },
+    origBounds: { x: 0.1, y: 0.1, w: 0.2, h: 0.2 },
+    tiles: [active, peer],
+    textLayers: [],
+    safeArea: safe,
+  });
+
+  assert.ok(Math.abs(snapped.w - 0.32) < 1e-6, 'Width snaps to peer width 0.32');
+  assert.ok(Math.abs(snapped.h - 0.28) < 1e-6, 'Height snaps to peer height 0.28');
+  assert.ok(guides.some((g) => g.kind === 'size-match' && g.axis === 'x' && g.label === 'W ='));
+  assert.ok(guides.some((g) => g.kind === 'size-match' && g.axis === 'y' && g.label === 'H ='));
+});
+
+test('updaterHelpers compares semver, normalizes release notes, resolves GitHub URLs, and formats bytes', () => {
+  assert.equal(isNewerVersion('v1.0.1', '1.0.0'), true);
+  assert.equal(isNewerVersion('1.1.0', '1.0.9'), true);
+  assert.equal(isNewerVersion('2.0.0', '1.9.9'), true);
+  assert.equal(isNewerVersion('v1.0.0', '1.0.0'), false);
+  assert.equal(isNewerVersion('1.0.0', '1.0.1'), false);
+
+  assert.equal(normalizeReleaseNotesText('<p>Added <strong>macOS</strong> support</p>'), 'Added macOS support');
+  assert.equal(
+    normalizeReleaseNotesText([{ version: '1.0.1', note: '<p>Bug fixes</p>' }]),
+    'v1.0.1\nBug fixes'
+  );
+
+  assert.equal(resolveGitHubReleasesUrl('owner/foliogrid'), 'https://github.com/owner/foliogrid/releases');
+  assert.equal(
+    resolveGitHubReleasesUrl('https://github.com/owner/foliogrid.git'),
+    'https://github.com/owner/foliogrid/releases'
+  );
+  assert.equal(resolveGitHubReleasesUrl(''), 'https://github.com');
+
+  assert.equal(formatTransferBytes(0), '0 MB');
+  assert.equal(formatTransferBytes(512 * 1024), '512 KB');
+  assert.equal(formatTransferBytes(15.5 * 1024 * 1024), '15.5 MB');
+});
+
+
+
+

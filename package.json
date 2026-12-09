@@ -1,7 +1,7 @@
 {
   "name": "foliogrid",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cross-platform mosaic collage, print layout, and multi-format export studio.",
   "main": "electron/main.cjs",
   "type": "module",
@@ -45,11 +45,15 @@
       "icon": "public/pwa-512x512.png"
     },
     "nsis": {
+      "artifactName": "FolioGrid-Windows-Installer-${version}.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "FolioGrid-Windows-Portable-${version}.${ext}"
     },
     "mac": {
       "target": [
@@ -62,7 +66,7 @@
           "arch": ["arm64", "x64"]
         }
       ],
-      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
+      "artifactName": "FolioGrid-macOS-${arch}-${version}.${ext}",
       "category": "public.app-category.photography",
       "icon": "public/pwa-512x512.png"
     },

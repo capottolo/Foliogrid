@@ -22,6 +22,9 @@ import {
   DEFAULT_TILE_TRANSFORM,
   generateLayoutTiles,
   randomizeTileAssignments,
+  removeImagesFromPage,
+  removeTilesFromPage,
+  reorderPages,
   resolveTileStyle,
   swapTileContents,
   syncLinkedTextLayers,
@@ -459,72 +462,33 @@ export default function App() {
     [setDoc, showToast]
   );
 
-  // Remove photo from import & update all pages cleanly
+  // Remove photo from import & update all pages WITHOUT resetting remaining tiles' layout
   const handleRemoveAsset = useCallback(
     (assetId: string) => {
+      const removeSet = new Set([assetId]);
       setDoc((prev) => {
         const nextAssets = prev.assets.filter((a) => a.id !== assetId);
-        const nextPages = prev.pages.map((p) => {
-          if (!p.photoIds.includes(assetId)) return p;
-          const nextPhotoIds = p.photoIds.filter((id) => id !== assetId);
-          const nextTiles = generateLayoutTiles({
-            photoIds: nextPhotoIds,
-            assets: nextAssets,
-            layoutMode: p.layoutMode,
-            paperFormat: prev.settings.paperFormat,
-            orientation: prev.settings.orientation,
-            margins: prev.settings.margins,
-            defaultStyle: prev.settings.defaultTileStyle,
-            existingTiles: p.tiles.filter((t) => t.imageId !== assetId),
-            customSize: prev.settings.customSize,
-            dpi: prev.settings.dpi,
-          });
-          return {
-            ...p,
-            photoIds: nextPhotoIds,
-            tiles: nextTiles,
-            textLayers: syncLinkedTextLayers(p.tiles, nextTiles, p.textLayers),
-          };
-        });
+        const nextPages = prev.pages.map((p) => removeImagesFromPage(p, removeSet));
         return { ...prev, assets: nextAssets, pages: nextPages };
       });
       setSelectedTileIds([]);
+      setEditTileMode(false);
     },
     [setDoc]
   );
 
-  // Remove multiple selected assets in bulk
+  // Remove multiple selected assets in bulk WITHOUT resetting remaining tiles' layout
   const handleRemoveMultipleAssets = useCallback(
     (assetIds: string[]) => {
       if (assetIds.length === 0) return;
       const removeSet = new Set(assetIds);
       setDoc((prev) => {
         const nextAssets = prev.assets.filter((a) => !removeSet.has(a.id));
-        const nextPages = prev.pages.map((p) => {
-          if (!p.photoIds.some((id) => removeSet.has(id))) return p;
-          const nextPhotoIds = p.photoIds.filter((id) => !removeSet.has(id));
-          const nextTiles = generateLayoutTiles({
-            photoIds: nextPhotoIds,
-            assets: nextAssets,
-            layoutMode: p.layoutMode,
-            paperFormat: prev.settings.paperFormat,
-            orientation: prev.settings.orientation,
-            margins: prev.settings.margins,
-            defaultStyle: prev.settings.defaultTileStyle,
-            existingTiles: p.tiles.filter((t) => !t.imageId || !removeSet.has(t.imageId)),
-            customSize: prev.settings.customSize,
-            dpi: prev.settings.dpi,
-          });
-          return {
-            ...p,
-            photoIds: nextPhotoIds,
-            tiles: nextTiles,
-            textLayers: syncLinkedTextLayers(p.tiles, nextTiles, p.textLayers),
-          };
-        });
+        const nextPages = prev.pages.map((p) => removeImagesFromPage(p, removeSet));
         return { ...prev, assets: nextAssets, pages: nextPages };
       });
       setSelectedTileIds([]);
+      setEditTileMode(false);
       showToast(`Removed ${assetIds.length} photo${assetIds.length > 1 ? 's' : ''}`);
     },
     [setDoc, showToast]
@@ -546,17 +510,19 @@ export default function App() {
       };
     });
     setSelectedTileIds([]);
+    setEditTileMode(false);
     showToast('Cleared all imported photos');
   }, [setDoc, showToast]);
 
-  // Toggle asset inclusion on active page when clicked in filmstrip
+  // Toggle asset inclusion on active page when clicked in filmstrip (removing leaves existing layout intact)
   const handleAssignAssetToActivePage = useCallback(
     (assetId: string) => {
       updateActivePage((page, currentDoc) => {
         const exists = page.photoIds.includes(assetId);
-        const nextPhotoIds = exists
-          ? page.photoIds.filter((id) => id !== assetId)
-          : [...page.photoIds, assetId];
+        if (exists) {
+          return removeImagesFromPage(page, new Set([assetId]));
+        }
+        const nextPhotoIds = [...page.photoIds, assetId];
         const nextTiles = generateLayoutTiles({
           photoIds: nextPhotoIds,
           assets: currentDoc.assets,
@@ -565,7 +531,7 @@ export default function App() {
           orientation: currentDoc.settings.orientation,
           margins: currentDoc.settings.margins,
           defaultStyle: currentDoc.settings.defaultTileStyle,
-          existingTiles: exists ? page.tiles.filter((t) => t.imageId !== assetId) : page.tiles,
+          existingTiles: page.tiles,
           customSize: currentDoc.settings.customSize,
           dpi: currentDoc.settings.dpi,
         });
@@ -850,44 +816,34 @@ export default function App() {
     [selectedTextId, updateActivePage]
   );
 
-  // Delete selected items
+  // Delete specific tile without recalculating remaining layout
+  const handleDeleteTile = useCallback(
+    (tileId: string) => {
+      updateActivePage((page) => removeTilesFromPage(page, new Set([tileId])));
+      setSelectedTileIds((prev) => prev.filter((id) => id !== tileId));
+      setEditTileMode(false);
+    },
+    [updateActivePage]
+  );
+
+  // Delete selected items without resetting/reflowing remaining tiles
   const handleDeleteSelected = useCallback(() => {
     if (selectedTextId) {
       handleDeleteTextLayer(selectedTextId);
       return;
     }
     if (selectedTileIds.length > 0) {
-      updateActivePage((page, currentDoc) => {
-        const tilesToRemove = new Set(
-          page.tiles.filter((t) => selectedTileIds.includes(t.id) && !t.lockPosition).map((t) => t.id)
-        );
-        if (tilesToRemove.size === 0) return page;
-        const removedImageIds = new Set(
-          page.tiles.filter((t) => tilesToRemove.has(t.id)).map((t) => t.imageId).filter(Boolean)
-        );
-        const nextPhotoIds = page.photoIds.filter((id) => !removedImageIds.has(id));
-        const nextTiles = generateLayoutTiles({
-          photoIds: nextPhotoIds,
-          assets: currentDoc.assets,
-          layoutMode: page.layoutMode,
-          paperFormat: currentDoc.settings.paperFormat,
-          orientation: currentDoc.settings.orientation,
-          margins: currentDoc.settings.margins,
-          defaultStyle: currentDoc.settings.defaultTileStyle,
-          existingTiles: page.tiles.filter((t) => !tilesToRemove.has(t.id)),
-          customSize: currentDoc.settings.customSize,
-          dpi: currentDoc.settings.dpi,
-        });
-        return {
-          ...page,
-          photoIds: nextPhotoIds,
-          tiles: nextTiles,
-          textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
-        };
-      });
-      setSelectedTileIds([]);
+      const targetIds = new Set(selectedTileIds);
+      updateActivePage((page) => removeTilesFromPage(page, targetIds));
+      setSelectedTileIds((prev) =>
+        prev.filter((id) => {
+          const tile = activePage.tiles.find((t) => t.id === id);
+          return Boolean(tile?.lockPosition);
+        })
+      );
+      setEditTileMode(false);
     }
-  }, [selectedTextId, selectedTileIds, handleDeleteTextLayer, updateActivePage]);
+  }, [selectedTextId, selectedTileIds, activePage.tiles, handleDeleteTextLayer, updateActivePage]);
 
   // Multi-page operations
   const handleAddPage = useCallback(() => {
@@ -949,6 +905,19 @@ export default function App() {
           activePageId: nextActive,
         };
       });
+    },
+    [setDoc]
+  );
+
+  const handleReorderPages = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      setDoc(
+        (prev) => ({
+          ...prev,
+          pages: reorderPages(prev.pages, fromIndex, toIndex),
+        }),
+        true
+      );
     },
     [setDoc]
   );
@@ -1322,6 +1291,7 @@ export default function App() {
               commit
             )
           }
+          onDeleteTile={handleDeleteTile}
           onSwapTiles={(sourceId, targetId) =>
             updateActivePage((p) => ({
               ...p,
@@ -1360,6 +1330,7 @@ export default function App() {
         onAddPage={handleAddPage}
         onDuplicatePage={handleDuplicatePage}
         onDeletePage={handleDeletePage}
+        onReorderPages={handleReorderPages}
         onOpenDistribute={() => setDistributeOpen(true)}
         onImportPhotos={() => photoInputRef.current?.click()}
         onAssignAssetToActivePage={handleAssignAssetToActivePage}

@@ -8,15 +8,19 @@ import {
   Crosshair,
   FlipHorizontal2,
   FlipVertical2,
+  Hand,
   ImagePlus,
   Link as LinkIcon,
   Lock,
   Maximize2,
+  Minus,
   Move,
+  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
   Square,
+  Trash2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -41,14 +45,22 @@ import {
   isWatermarkVisibleOnPage,
 } from '../engine/paperMetrics';
 import {
+  clampTileImageZoom,
+  clampWorkspaceZoom,
   computeResizeSmartGuides,
   computeSafeArea,
   computeSmartGuides,
+  computeZoomPanOffset,
   reflowOnTileResize,
   resolveTileStyle,
+  stepWorkspaceZoom,
+  TILE_IMAGE_ZOOM_MAX,
+  TILE_IMAGE_ZOOM_MIN,
+  WORKSPACE_ZOOM_MAX,
+  WORKSPACE_ZOOM_MIN,
 } from '../engine/layoutEngine';
 
-export type ZoomPreset = 'fit' | 0.5 | 1 | 2;
+export type ZoomPreset = 'fit' | 'custom' | 0.5 | 1 | 2 | 4;
 const GHOST_OVERFLOW_PAD = 220;
 
 export function renderEditTileGhostCanvas(
@@ -176,6 +188,7 @@ interface WorkspaceCanvasProps {
   onSelectText: (id: string | null) => void;
   onToggleEditTileMode: (active?: boolean) => void;
   onUpdateTiles: (nextTiles: Tile[], commitHistory?: boolean) => void;
+  onDeleteTile?: (tileId: string) => void;
   onSwapTiles: (sourceId: string, targetId: string) => void;
   onUpdateTileTransform: (tileId: string, patch: Partial<TileImageTransform>, commitHistory?: boolean) => void;
   onReplaceTilePhoto: (tileId: string) => void;
@@ -201,6 +214,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   onSelectText,
   onToggleEditTileMode,
   onUpdateTiles,
+  onDeleteTile,
   onSwapTiles,
   onUpdateTileTransform,
   onReplaceTilePhoto,
@@ -216,6 +230,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   const [customZoom, setCustomZoom] = useState<number>(1);
   const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
   const [spacePressed, setSpacePressed] = useState(false);
+  const [panToolActive, setPanToolActive] = useState(false);
   const [isPanningSheet, setIsPanningSheet] = useState(false);
   const [smartGuides, setSmartGuides] = useState<SnapGuide[]>([]);
   const [swapTargetId, setSwapTargetId] = useState<string | null>(null);
@@ -228,7 +243,13 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     height: number;
   } | null>(null);
 
-  const touchPanRef = useRef<{ x: number; y: number } | null>(null);
+  const touchGestureRef = useRef<{
+    panOrigin: { x: number; y: number };
+    midX: number;
+    midY: number;
+    startDist: number;
+    startZoom: number;
+  } | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -297,6 +318,81 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   const sheetH = Math.round(base72.trimHeightPx * effectiveZoom);
   const bleedPxDisplay = (settings.bleedMm / dimsMm.widthMm) * sheetW;
 
+  const zoomStateRef = useRef({
+    effectiveZoom,
+    panOffset,
+    editTileMode,
+    selectedTileIds,
+  });
+  zoomStateRef.current = { effectiveZoom, panOffset, editTileMode, selectedTileIds };
+
+  const applyZoomWithAnchor = useCallback((nextZoomRaw: number, clientX?: number, clientY?: number) => {
+    const { effectiveZoom: prevZ, panOffset: prevPan } = zoomStateRef.current;
+    const nextZ = clampWorkspaceZoom(nextZoomRaw);
+    setZoomMode('custom');
+    setCustomZoom(nextZ);
+
+    const el = containerRef.current;
+    if (el && typeof clientX === 'number' && typeof clientY === 'number') {
+      const rect = el.getBoundingClientRect();
+      const relX = clientX - (rect.left + rect.width / 2);
+      const relY = clientY - (rect.top + rect.height / 2);
+      setPanOffset(
+        computeZoomPanOffset({
+          panOffset: prevPan,
+          prevZoom: prevZ,
+          nextZoom: nextZ,
+          relX,
+          relY,
+        })
+      );
+    } else {
+      setPanOffset(
+        computeZoomPanOffset({
+          panOffset: prevPan,
+          prevZoom: prevZ,
+          nextZoom: nextZ,
+          relX: 0,
+          relY: 0,
+        })
+      );
+    }
+  }, []);
+
+  // Non-passive wheel & trackpad pinch-to-zoom listener on stage (up to 400%)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[role="toolbar"]')) return;
+
+      const { effectiveZoom: curZ, editTileMode: inEdit, selectedTileIds: selIds } = zoomStateRef.current;
+      // Plain wheel over a selected tile in Edit Tile Mode zooms the image inside the tile;
+      // Ctrl/Meta+wheel or wheel anywhere else zooms the sheet workspace smoothly up to 400%.
+      if (inEdit && !e.ctrlKey && !e.metaKey) {
+        const tileEl = target?.closest('[data-testid^="tile-"]') as HTMLElement | null;
+        const tileId = tileEl?.dataset.testid?.replace(/^tile-/, '');
+        if (tileId && selIds.includes(tileId)) {
+          return;
+        }
+      }
+
+      e.preventDefault();
+      const factor =
+        e.ctrlKey || e.metaKey
+          ? Math.exp(-e.deltaY * 0.01)
+          : e.deltaY < 0
+            ? 1.12
+            : 1 / 1.12;
+      applyZoomWithAnchor(curZ * factor, e.clientX, e.clientY);
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [applyZoomWithAnchor]);
+
   const assetsMap = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
   const safeArea = useMemo(
     () =>
@@ -356,9 +452,10 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     if (!loadedEditImage || loadedEditImage.src !== activeEditAsset.src) return;
     if (!loadedEditImage.img.complete || loadedEditImage.img.naturalWidth <= 0) return;
 
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     const cssW = sheetW + GHOST_OVERFLOW_PAD * 2;
     const cssH = sheetH + GHOST_OVERFLOW_PAD * 2;
+    const dpr = Math.max(0.5, Math.min(rawDpr, 4096 / Math.max(1, cssW, cssH)));
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -380,17 +477,17 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   }, [activeEditTile, activeEditAsset?.src, loadedEditImage, sheetW, sheetH, effectiveZoom, settings.defaultTileStyle]);
 
   const selectZoomPreset = (preset: ZoomPreset) => {
-    setZoomMode(preset);
     if (preset === 'fit') {
+      setZoomMode('fit');
       setPanOffset({ x: 0, y: 0 });
-    } else {
-      setCustomZoom(preset);
+    } else if (typeof preset === 'number') {
+      applyZoomWithAnchor(preset);
     }
   };
 
-  // Sheet Pan (Space + Drag) OR Marquee Rectangle Selection (Click & Drag on empty stage/sheet)
+  // Sheet Pan (Space + Drag / Hand Tool / Middle Mouse) OR Marquee Rectangle Selection
   const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (spacePressed || e.button === 1) {
+    if (spacePressed || panToolActive || e.button === 1) {
       e.preventDefault();
       setIsPanningSheet(true);
       const startX = e.clientX;
@@ -494,28 +591,64 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     window.addEventListener('mouseup', onUp);
   };
 
-  // Two-finger touch pan on workspace
+  // Two-finger touch pinch-to-zoom (up to 400%) & pan on workspace
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 2) {
-      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      touchPanRef.current = { x: cx - panOffset.x, y: cy - panOffset.y };
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const cx = (t1.clientX + t2.clientX) / 2;
+      const cy = (t1.clientY + t2.clientY) / 2;
+      const dist = Math.max(1, Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY));
+      touchGestureRef.current = {
+        panOrigin: { ...panOffset },
+        midX: cx,
+        midY: cy,
+        startDist: dist,
+        startZoom: effectiveZoom,
+      };
     }
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length === 2 && touchPanRef.current) {
-      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      setPanOffset({
-        x: cx - touchPanRef.current.x,
-        y: cy - touchPanRef.current.y,
-      });
+    if (e.touches.length === 2 && touchGestureRef.current) {
+      e.preventDefault();
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const cx = (t1.clientX + t2.clientX) / 2;
+      const cy = (t1.clientY + t2.clientY) / 2;
+      const dist = Math.max(1, Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY));
+      const { panOrigin, midX, midY, startDist, startZoom } = touchGestureRef.current;
+      const nextZ = clampWorkspaceZoom(startZoom * (dist / startDist));
+      setZoomMode('custom');
+      setCustomZoom(nextZ);
+
+      const el = containerRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const relX = midX - (rect.left + rect.width / 2);
+        const relY = midY - (rect.top + rect.height / 2);
+        const anchored = computeZoomPanOffset({
+          panOffset: panOrigin,
+          prevZoom: startZoom,
+          nextZoom: nextZ,
+          relX,
+          relY,
+        });
+        setPanOffset({
+          x: anchored.x + (cx - midX),
+          y: anchored.y + (cy - midY),
+        });
+      } else {
+        setPanOffset({
+          x: panOrigin.x + (cx - midX),
+          y: panOrigin.y + (cy - midY),
+        });
+      }
     }
   };
 
   const handleTouchEnd = () => {
-    touchPanRef.current = null;
+    touchGestureRef.current = null;
   };
 
   // Background CSS style for sheet preview
@@ -535,7 +668,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
 
   // Direct tile position drag (via Move tile handle or Alt+Drag) with magnetic alignment snap
   const handleTileMoveStart = (e: React.MouseEvent, tile: Tile) => {
-    if (spacePressed || e.button !== 0 || tile.lockPosition) return;
+    if (spacePressed || panToolActive || e.button !== 0 || tile.lockPosition) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -590,7 +723,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
 
   // Tile mouse interactions (Link pick, Alt+Drag move, Drag to Swap OR Move, Edit Tile Pan)
   const handleTileMouseDown = (e: React.MouseEvent, tile: Tile) => {
-    if (spacePressed || e.button === 1) return;
+    if (spacePressed || panToolActive || e.button === 1) return;
     e.stopPropagation();
 
     if (linkTargetMode) {
@@ -815,7 +948,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
 
   // Text box drag & resize
   const handleTextMouseDown = (e: React.MouseEvent, layer: TextLayer) => {
-    if (spacePressed || editingTextId === layer.id) return;
+    if (spacePressed || panToolActive || e.button === 1 || editingTextId === layer.id) return;
     e.stopPropagation();
     onSelectText(layer.id);
     onSelectTiles([]);
@@ -892,7 +1025,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
 
   // Watermark free drag on sheet
   const handleWatermarkMouseDown = (e: React.MouseEvent) => {
-    if (spacePressed || e.button !== 0) return;
+    if (spacePressed || panToolActive || e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -1055,10 +1188,10 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
         }
       }}
       className={`relative flex-1 overflow-hidden bg-slate-100 dark:bg-slate-950 flex items-center justify-center ${
-        spacePressed || isPanningSheet ? 'cursor-grab active:cursor-grabbing' : ''
+        spacePressed || panToolActive || isPanningSheet ? 'cursor-grab active:cursor-grabbing' : ''
       }`}
     >
-      {/* Responsive Top Workspace Bar (Sheet Readout + Zoom Toolbar) */}
+      {/* Responsive Top Workspace Bar (Sheet Readout + Zoom Toolbar up to 400%) */}
       <div className="absolute top-2.5 inset-x-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
         <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 shadow-sm pointer-events-auto">
           <span className="font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
@@ -1078,29 +1211,97 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-sm pointer-events-auto ml-auto">
+        <div
+          role="toolbar"
+          aria-label="Workspace Zoom Controls"
+          onMouseDown={(e) => e.stopPropagation()}
+          className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-sm pointer-events-auto ml-auto"
+        >
+          <button
+            type="button"
+            aria-label="Toggle pan mode"
+            aria-pressed={panToolActive}
+            title="Pan Sheet (or hold Space + Drag)"
+            onClick={() => setPanToolActive((p) => !p)}
+            className={`inline-flex items-center justify-center w-6 h-6 rounded transition-colors ${
+              panToolActive
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Hand className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+
           {(
             [
               { id: 'fit', label: 'Fit' },
               { id: 0.5, label: '50%' },
               { id: 1, label: '100%' },
               { id: 2, label: '200%' },
+              { id: 4, label: '400%' },
             ] as Array<{ id: ZoomPreset; label: string }>
-          ).map((z) => (
-            <button
-              key={String(z.id)}
-              type="button"
-              onClick={() => selectZoomPreset(z.id)}
-              className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
-                zoomMode === z.id
-                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {z.label}
-            </button>
-          ))}
-          <span className="px-1.5 text-[11px] font-mono-tabular text-slate-500 dark:text-slate-400">
+          ).map((z) => {
+            const isPresetActive =
+              z.id === 'fit'
+                ? zoomMode === 'fit'
+                : zoomMode !== 'fit' && typeof z.id === 'number' && Math.abs(effectiveZoom - z.id) < 0.005;
+            return (
+              <button
+                key={String(z.id)}
+                type="button"
+                onClick={() => selectZoomPreset(z.id)}
+                className={`px-2 py-1 text-[11px] font-medium rounded transition-colors ${
+                  isPresetActive
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {z.label}
+              </button>
+            );
+          })}
+
+          <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+
+          <button
+            type="button"
+            aria-label="Zoom out workspace"
+            title="Zoom out"
+            disabled={effectiveZoom <= WORKSPACE_ZOOM_MIN + 0.001}
+            onClick={() => applyZoomWithAnchor(stepWorkspaceZoom(effectiveZoom, -0.25))}
+            className="inline-flex items-center justify-center w-6 h-6 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+
+          <input
+            type="range"
+            aria-label="Workspace zoom"
+            min={Math.round(WORKSPACE_ZOOM_MIN * 100)}
+            max={Math.round(WORKSPACE_ZOOM_MAX * 100)}
+            step={5}
+            value={Math.round(effectiveZoom * 100)}
+            onChange={(e) => applyZoomWithAnchor(Number(e.target.value) / 100)}
+            className="w-20 accent-blue-600 cursor-pointer"
+          />
+
+          <button
+            type="button"
+            aria-label="Zoom in workspace"
+            title="Zoom in (up to 400%)"
+            disabled={effectiveZoom >= WORKSPACE_ZOOM_MAX - 0.001}
+            onClick={() => applyZoomWithAnchor(stepWorkspaceZoom(effectiveZoom, 0.25))}
+            className="inline-flex items-center justify-center w-6 h-6 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+
+          <span
+            data-testid="workspace-zoom-percent"
+            className="px-1.5 w-11 text-right text-[11px] font-mono-tabular text-slate-600 dark:text-slate-300"
+          >
             {Math.round(effectiveZoom * 100)}%
           </span>
         </div>
@@ -1180,27 +1381,51 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
             </button>
           </div>
 
-          {/* Image Zoom 0-200% */}
-          <div className="flex items-center gap-1.5 border-r border-slate-200 dark:border-slate-700 pr-2">
-            <ZoomOut className="w-3.5 h-3.5 text-slate-400" />
+          {/* Image Zoom 10-400% */}
+          <div className="flex items-center gap-1 border-r border-slate-200 dark:border-slate-700 pr-2">
+            <button
+              type="button"
+              aria-label="Zoom out tile image"
+              title="Zoom out tile image"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  zoom: clampTileImageZoom(activeEditTile.transform.zoom - 0.15),
+                })
+              }
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
             <input
               type="range"
               aria-label="Tile image zoom"
-              min={10}
-              max={200}
+              min={Math.round(TILE_IMAGE_ZOOM_MIN * 100)}
+              max={Math.round(TILE_IMAGE_ZOOM_MAX * 100)}
               value={Math.round(activeEditTile.transform.zoom * 100)}
               onChange={(e) =>
                 onUpdateTileTransform(
                   activeEditTile.id,
-                  { zoom: Number(e.target.value) / 100 },
+                  { zoom: clampTileImageZoom(Number(e.target.value) / 100) },
                   false
                 )
               }
               onMouseUp={() => onUpdateTileTransform(activeEditTile.id, {}, true)}
               className="w-24 accent-blue-600"
             />
-            <ZoomIn className="w-3.5 h-3.5 text-slate-400" />
-            <span className="w-9 text-[11px] font-mono-tabular text-slate-600 dark:text-slate-300">
+            <button
+              type="button"
+              aria-label="Zoom in tile image"
+              title="Zoom in tile image (up to 400%)"
+              onClick={() =>
+                onUpdateTileTransform(activeEditTile.id, {
+                  zoom: clampTileImageZoom(activeEditTile.transform.zoom + 0.15),
+                })
+              }
+              className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <span className="w-10 text-[11px] font-mono-tabular text-slate-600 dark:text-slate-300">
               {Math.round(activeEditTile.transform.zoom * 100)}%
             </span>
           </div>
@@ -1345,7 +1570,8 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       {/* Centered Panned & Zoomed Sheet Container */}
       <div
         style={{
-          transform: `translate(${panOffset.x}px, ${panOffset.y}px)`,
+          transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0)`,
+          willChange: isPanningSheet ? 'transform' : undefined,
         }}
         className="relative flex items-center justify-center"
       >
@@ -1442,12 +1668,12 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                     onToggleEditTileMode(true);
                   }}
                   onWheel={(e) => {
-                    if (editTileMode && isSelected) {
+                    if (editTileMode && isSelected && !e.ctrlKey && !e.metaKey) {
                       e.preventDefault();
-                      const delta = e.deltaY < 0 ? 0.08 : -0.08;
+                      const delta = e.deltaY < 0 ? 0.1 : -0.1;
                       onUpdateTileTransform(
                         tile.id,
-                        { zoom: Math.max(0.1, Math.min(2.0, tile.transform.zoom + delta)) },
+                        { zoom: clampTileImageZoom(tile.transform.zoom + delta) },
                         true
                       );
                     }
@@ -1558,18 +1784,35 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
                     </div>
                   )}
 
-                  {/* Move & Resize Handles on single-selected unlocked tile */}
+                  {/* Move, Delete & Resize Handles on single-selected unlocked tile */}
                   {isSelected && selectedTileIds.length === 1 && !tile.lockPosition && !editTileMode && !linkTargetMode && (
                     <>
-                      <button
-                        type="button"
-                        aria-label="Move tile"
-                        title="Drag to move tile (or Alt+Drag)"
-                        onMouseDown={(e) => handleTileMoveStart(e, tile)}
-                        className="absolute top-1.5 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] font-medium z-30 shadow cursor-move hover:bg-blue-700"
-                      >
-                        <Move className="w-3 h-3" />
-                      </button>
+                      <div className="absolute top-1.5 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 z-30">
+                        <button
+                          type="button"
+                          aria-label="Move tile"
+                          title="Drag to move tile (or Alt+Drag)"
+                          onMouseDown={(e) => handleTileMoveStart(e, tile)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] font-medium shadow cursor-move hover:bg-blue-700"
+                        >
+                          <Move className="w-3 h-3" />
+                        </button>
+                        {onDeleteTile && (
+                          <button
+                            type="button"
+                            aria-label="Delete tile"
+                            title="Delete tile (Del)"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteTile(tile.id);
+                            }}
+                            className="inline-flex items-center justify-center px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-medium shadow hover:bg-red-700"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
 
                       {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as ResizeHandle[]).map((h) => {
                         const posClass =

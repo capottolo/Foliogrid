@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  GripVertical,
   ImagePlus,
   LayoutTemplate,
   Plus,
@@ -20,6 +23,7 @@ interface BottomFilmstripProps {
   onAddPage: () => void;
   onDuplicatePage: (pageId: string) => void;
   onDeletePage: (pageId: string) => void;
+  onReorderPages: (fromIndex: number, toIndex: number) => void;
   onOpenDistribute: () => void;
   onImportPhotos: () => void;
   onAssignAssetToActivePage: (assetId: string) => void;
@@ -37,6 +41,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = ({
   onAddPage,
   onDuplicatePage,
   onDeletePage,
+  onReorderPages,
   onOpenDistribute,
   onImportPhotos,
   onAssignAssetToActivePage,
@@ -45,6 +50,8 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = ({
   onClearAllAssets,
 }) => {
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
+  const [dragPageIdx, setDragPageIdx] = useState<number | null>(null);
+  const [dropInsertIdx, setDropInsertIdx] = useState<number | null>(null);
   const lastClickedIndexRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -96,35 +103,186 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = ({
       className="h-36 shrink-0 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col z-20"
     >
       {/* Multi-Page Bar & Bulk Actions */}
-      <div className="h-9 px-3 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/50">
-        <div className="flex items-center gap-1.5 overflow-x-auto studio-scroll">
+      <div className="min-h-10 py-1 px-3 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/50">
+        <div
+          className="flex items-center gap-1.5 overflow-x-auto studio-scroll py-0.5"
+          onDragOver={(e) => {
+            if (dragPageIdx !== null) e.preventDefault();
+          }}
+        >
           {pages.map((p, idx) => {
             const isActive = p.id === activePageId;
+            const isDragging = dragPageIdx === idx;
+            const showInsertBefore =
+              dragPageIdx !== null &&
+              dropInsertIdx === idx &&
+              dragPageIdx !== idx &&
+              dragPageIdx !== idx - 1;
+            const showInsertAfter =
+              dragPageIdx !== null &&
+              idx === pages.length - 1 &&
+              dropInsertIdx === pages.length &&
+              dragPageIdx !== pages.length - 1;
+
+            const finalizeDrop = (targetInsertIdx: number) => {
+              if (dragPageIdx === null) return;
+              const adjustedTarget =
+                targetInsertIdx > dragPageIdx ? targetInsertIdx - 1 : targetInsertIdx;
+              if (adjustedTarget !== dragPageIdx) {
+                onReorderPages(dragPageIdx, adjustedTarget);
+              }
+              setDragPageIdx(null);
+              setDropInsertIdx(null);
+            };
+
             return (
               <div
                 key={p.id}
-                className={`inline-flex items-center rounded-md border text-xs transition-colors shrink-0 ${
-                  isActive
-                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
-                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
+                className="relative flex items-center shrink-0"
+                onDragOver={(e) => {
+                  if (dragPageIdx === null) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const insertBefore = e.clientX < rect.left + rect.width / 2;
+                  setDropInsertIdx(insertBefore ? idx : idx + 1);
+                }}
+                onDrop={(e) => {
+                  if (dragPageIdx === null) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const insertBefore = e.clientX < rect.left + rect.width / 2;
+                  finalizeDrop(insertBefore ? idx : idx + 1);
+                }}
               >
-                <button
-                  type="button"
-                  onClick={() => onSelectPage(p.id)}
-                  className="px-2.5 py-1 whitespace-nowrap"
+                {showInsertBefore && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="page-drop-indicator"
+                    className="absolute -left-1.5 top-0 bottom-0 w-1 rounded-full bg-blue-600 shadow-[0_0_8px_rgba(37,99,235,0.6)] z-20 pointer-events-none"
+                  />
+                )}
+
+                <div
+                  draggable={pages.length > 1}
+                  data-testid={`page-tab-${p.id}`}
+                  onDragStart={(e) => {
+                    setDragPageIdx(idx);
+                    setDropInsertIdx(idx);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', p.id);
+                  }}
+                  onDragEnd={() => {
+                    setDragPageIdx(null);
+                    setDropInsertIdx(null);
+                  }}
+                  className={`group inline-flex items-center gap-1 rounded-md border text-xs transition-all shrink-0 ${
+                    isDragging ? 'opacity-45 scale-95 border-dashed border-blue-500' : ''
+                  } ${
+                    isActive
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
                 >
-                  {p.name || `Page ${idx + 1}`} ({p.photoIds.length})
-                </button>
-                {pages.length > 1 && (
+                  {pages.length > 1 && (
+                    <span
+                      title="Drag to reorder page"
+                      aria-hidden="true"
+                      className="pl-1.5 text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-300 cursor-grab active:cursor-grabbing"
+                    >
+                      <GripVertical className="w-3 h-3" />
+                    </span>
+                  )}
+
+                  {/* Quick move left button */}
+                  {pages.length > 1 && idx > 0 && (
+                    <button
+                      type="button"
+                      aria-label={`Move ${p.name || `Page ${idx + 1}`} left`}
+                      title="Move page left"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReorderPages(idx, idx - 1);
+                      }}
+                      className="w-4 h-4 rounded flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                    >
+                      <ChevronLeft className="w-3 h-3" />
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    aria-label={`Delete ${p.name}`}
-                    onClick={() => onDeletePage(p.id)}
-                    className="pr-1.5 text-slate-400 hover:text-red-500"
+                    onClick={() => onSelectPage(p.id)}
+                    className={`inline-flex items-center gap-1.5 py-1 whitespace-nowrap ${
+                      pages.length > 1 ? 'px-1' : 'px-2.5'
+                    }`}
                   >
-                    <X className="w-3 h-3" />
+                    {/* Miniature page layout preview */}
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-block rounded-[2px] border overflow-hidden shrink-0 ${
+                        settings.orientation === 'landscape' ? 'w-4 h-3' : 'w-3 h-4'
+                      } ${
+                        isActive
+                          ? 'border-blue-500 bg-white dark:bg-slate-900'
+                          : 'border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800'
+                      }`}
+                    >
+                      {p.tiles.slice(0, 6).map((tile) => (
+                        <span
+                          key={tile.id}
+                          style={{
+                            left: `${tile.x * 100}%`,
+                            top: `${tile.y * 100}%`,
+                            width: `${Math.max(12, tile.w * 100)}%`,
+                            height: `${Math.max(12, tile.h * 100)}%`,
+                          }}
+                          className="absolute bg-blue-500/70 dark:bg-blue-400/70 border-[0.5px] border-white/80 dark:border-slate-900"
+                        />
+                      ))}
+                    </span>
+                    <span>
+                      {p.name || `Page ${idx + 1}`} ({p.photoIds.length})
+                    </span>
                   </button>
+
+                  {/* Quick move right button */}
+                  {pages.length > 1 && idx < pages.length - 1 && (
+                    <button
+                      type="button"
+                      aria-label={`Move ${p.name || `Page ${idx + 1}`} right`}
+                      title="Move page right"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReorderPages(idx, idx + 1);
+                      }}
+                      className="w-4 h-4 rounded flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                    >
+                      <ChevronRight className="w-3 h-3" />
+                    </button>
+                  )}
+
+                  {pages.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label={`Delete ${p.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeletePage(p.id);
+                      }}
+                      className="pr-1.5 text-slate-400 hover:text-red-500"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+
+                {showInsertAfter && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="page-drop-indicator"
+                    className="absolute -right-1.5 top-0 bottom-0 w-1 rounded-full bg-blue-600 shadow-[0_0_8px_rgba(37,99,235,0.6)] z-20 pointer-events-none"
+                  />
                 )}
               </div>
             );

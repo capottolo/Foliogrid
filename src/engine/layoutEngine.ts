@@ -1261,3 +1261,127 @@ export function syncLinkedTextLayers(
   });
 }
 
+/**
+ * Reorders pages array immutably from `fromIndex` to `toIndex`.
+ */
+export function reorderPages<T>(pages: T[], fromIndex: number, toIndex: number): T[] {
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= pages.length ||
+    toIndex >= pages.length ||
+    fromIndex === toIndex
+  ) {
+    return pages;
+  }
+  const next = [...pages];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+/**
+ * Removes unlocked tiles matching `tileIdsToRemove` WITHOUT recalculating or shifting
+ * any remaining tiles, leaving an empty space where deleted tiles stood.
+ */
+export function removeTilesFromPage<
+  T extends {
+    photoIds: string[];
+    tiles: Tile[];
+    textLayers: TextLayer[];
+  }
+>(page: T, tileIdsToRemove: Set<string>): T {
+  const removed = page.tiles.filter(
+    (t) => tileIdsToRemove.has(t.id) && !t.lockPosition
+  );
+  if (removed.length === 0) return page;
+
+  const actualRemovedIds = new Set(removed.map((t) => t.id));
+  const nextTiles = page.tiles.filter((t) => !actualRemovedIds.has(t.id));
+  const stillUsedImageIds = new Set(
+    nextTiles.map((t) => t.imageId).filter((id): id is string => Boolean(id))
+  );
+  const removedImageIds = new Set(
+    removed.map((t) => t.imageId).filter((id): id is string => Boolean(id))
+  );
+  const nextPhotoIds = page.photoIds.filter(
+    (id) => !removedImageIds.has(id) || stillUsedImageIds.has(id)
+  );
+
+  return {
+    ...page,
+    photoIds: nextPhotoIds,
+    tiles: nextTiles,
+    textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
+  };
+}
+
+/**
+ * Removes tiles referencing any of `imageIdsToRemove` WITHOUT recalculating or shifting
+ * any remaining tiles on the page.
+ */
+export function removeImagesFromPage<
+  T extends {
+    photoIds: string[];
+    tiles: Tile[];
+    textLayers: TextLayer[];
+  }
+>(page: T, imageIdsToRemove: Set<string>): T {
+  const hasPhoto = page.photoIds.some((id) => imageIdsToRemove.has(id));
+  const hasTile = page.tiles.some((t) => Boolean(t.imageId && imageIdsToRemove.has(t.imageId)));
+  if (!hasPhoto && !hasTile) return page;
+
+  const nextPhotoIds = page.photoIds.filter((id) => !imageIdsToRemove.has(id));
+  const nextTiles = page.tiles.filter(
+    (t) => !t.imageId || !imageIdsToRemove.has(t.imageId)
+  );
+
+  return {
+    ...page,
+    photoIds: nextPhotoIds,
+    tiles: nextTiles,
+    textLayers: syncLinkedTextLayers(page.tiles, nextTiles, page.textLayers),
+  };
+}
+
+export const WORKSPACE_ZOOM_MIN = 0.25;
+export const WORKSPACE_ZOOM_MAX = 4.0;
+export const TILE_IMAGE_ZOOM_MIN = 0.1;
+export const TILE_IMAGE_ZOOM_MAX = 4.0;
+
+export function clampWorkspaceZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.max(WORKSPACE_ZOOM_MIN, Math.min(WORKSPACE_ZOOM_MAX, Math.round(zoom * 1000) / 1000));
+}
+
+export function clampTileImageZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.max(TILE_IMAGE_ZOOM_MIN, Math.min(TILE_IMAGE_ZOOM_MAX, Math.round(zoom * 1000) / 1000));
+}
+
+export function stepWorkspaceZoom(currentZoom: number, delta: number): number {
+  const stepped = Math.round((currentZoom + delta) * 20) / 20;
+  return clampWorkspaceZoom(stepped);
+}
+
+/**
+ * Computes the new sheet panOffset so that the point at `(relX, relY)` from the
+ * workspace center stays stationary under the pointer when zooming from `prevZoom` to `nextZoom`.
+ */
+export function computeZoomPanOffset(params: {
+  panOffset: { x: number; y: number };
+  prevZoom: number;
+  nextZoom: number;
+  relX: number;
+  relY: number;
+}): { x: number; y: number } {
+  const { panOffset, prevZoom, nextZoom, relX, relY } = params;
+  if (prevZoom <= 0 || nextZoom <= 0) return panOffset;
+  const ratio = nextZoom / prevZoom;
+  return {
+    x: relX - (relX - panOffset.x) * ratio,
+    y: relY - (relY - panOffset.y) * ratio,
+  };
+}
+
+

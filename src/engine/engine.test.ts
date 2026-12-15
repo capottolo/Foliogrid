@@ -20,6 +20,17 @@ import {
   computeSafeArea,
   resolveTileStyle,
   syncLinkedTextLayers,
+  reorderPages,
+  removeTilesFromPage,
+  removeImagesFromPage,
+  WORKSPACE_ZOOM_MIN,
+  WORKSPACE_ZOOM_MAX,
+  TILE_IMAGE_ZOOM_MIN,
+  TILE_IMAGE_ZOOM_MAX,
+  clampWorkspaceZoom,
+  clampTileImageZoom,
+  stepWorkspaceZoom,
+  computeZoomPanOffset,
   DEFAULT_TILE_STYLE,
   DEFAULT_TILE_TRANSFORM,
 } from './layoutEngine';
@@ -756,6 +767,150 @@ test('updaterHelpers compares semver, normalizes release notes, resolves GitHub 
   assert.equal(formatTransferBytes(512 * 1024), '512 KB');
   assert.equal(formatTransferBytes(15.5 * 1024 * 1024), '15.5 MB');
 });
+
+test('reorderPages moves pages forward/backward immutably and handles invalid indices cleanly', () => {
+  const pages = [
+    { id: 'p1', name: 'Page 1' },
+    { id: 'p2', name: 'Page 2' },
+    { id: 'p3', name: 'Page 3' },
+  ];
+
+  const movedRight = reorderPages(pages, 0, 2);
+  assert.deepEqual(movedRight.map((p) => p.id), ['p2', 'p3', 'p1']);
+  assert.deepEqual(pages.map((p) => p.id), ['p1', 'p2', 'p3'], 'Original array remains untouched');
+
+  const movedLeft = reorderPages(movedRight, 2, 0);
+  assert.deepEqual(movedLeft.map((p) => p.id), ['p1', 'p2', 'p3']);
+
+  assert.equal(reorderPages(pages, 1, 1), pages);
+  assert.equal(reorderPages(pages, -1, 1), pages);
+  assert.equal(reorderPages(pages, 0, 99), pages);
+});
+
+test('removeTilesFromPage removes target tile without shifting or resizing surviving tiles and unlinks attached text', () => {
+  const margins = { vertical: 15, horizontal: 15, tileSpacing: 12, locked: true };
+  const initialTiles = generateLayoutTiles({
+    photoIds: ['img-1', 'img-2', 'img-3'],
+    assets: SAMPLE_ASSETS,
+    layoutMode: 'horizontal-rect',
+    paperFormat: 'A4',
+    orientation: 'portrait',
+    margins,
+    defaultStyle: DEFAULT_TILE_STYLE,
+  });
+  assert.equal(initialTiles.length, 3);
+
+  const lockedTile: Tile = {
+    ...initialTiles[2],
+    lockPosition: true,
+  };
+  const page = {
+    photoIds: ['img-1', 'img-2', 'img-3'],
+    tiles: [initialTiles[0], initialTiles[1], lockedTile],
+    textLayers: [
+      {
+        id: 'txt-linked',
+        text: 'Linked label',
+        x: 0.2,
+        y: 0.4,
+        w: 0.25,
+        h: 0.08,
+        fontFamily: 'Plus Jakarta Sans',
+        fontSize: 24,
+        color: '#0f172a',
+        bold: false,
+        italic: false,
+        align: 'center' as const,
+        hasBackground: true,
+        backgroundColor: '#ffffff',
+        backgroundOpacity: 100,
+        borderRadius: 0,
+        vertical: false,
+        linkedTileId: initialTiles[1].id,
+        zOrder: 'above-tiles' as const,
+      },
+    ],
+  };
+
+  // Attempt to delete middle tile + locked third tile
+  const nextPage = removeTilesFromPage(page, new Set([initialTiles[1].id, lockedTile.id]));
+  assert.equal(nextPage.tiles.length, 2, 'Middle tile removed, locked third tile preserved');
+  assert.deepEqual(nextPage.photoIds, ['img-1', 'img-3']);
+
+  // Exact coordinates of surviving tiles must remain identical (no reflow!)
+  assert.equal(nextPage.tiles[0].x, initialTiles[0].x);
+  assert.equal(nextPage.tiles[0].y, initialTiles[0].y);
+  assert.equal(nextPage.tiles[0].w, initialTiles[0].w);
+  assert.equal(nextPage.tiles[0].h, initialTiles[0].h);
+  assert.equal(nextPage.tiles[1].x, lockedTile.x);
+  assert.equal(nextPage.tiles[1].y, lockedTile.y);
+  assert.equal(nextPage.tiles[1].w, lockedTile.w);
+  assert.equal(nextPage.tiles[1].h, lockedTile.h);
+
+  // Linked text cleanly unlinks instead of disappearing
+  assert.equal(nextPage.textLayers.length, 1);
+  assert.equal(nextPage.textLayers[0].linkedTileId, null);
+});
+
+test('removeImagesFromPage removes matching image tiles cleanly without layout recalculation', () => {
+  const margins = { vertical: 15, horizontal: 15, tileSpacing: 12, locked: true };
+  const initialTiles = generateLayoutTiles({
+    photoIds: ['img-1', 'img-2', 'img-3'],
+    assets: SAMPLE_ASSETS,
+    layoutMode: 'all-square',
+    paperFormat: 'A4',
+    orientation: 'portrait',
+    margins,
+    defaultStyle: DEFAULT_TILE_STYLE,
+  });
+
+  const page = {
+    photoIds: ['img-1', 'img-2', 'img-3'],
+    tiles: initialTiles,
+    textLayers: [],
+  };
+
+  const nextPage = removeImagesFromPage(page, new Set(['img-1']));
+  assert.equal(nextPage.tiles.length, 2);
+  assert.deepEqual(nextPage.photoIds, ['img-2', 'img-3']);
+  assert.equal(nextPage.tiles[0].x, initialTiles[1].x);
+  assert.equal(nextPage.tiles[0].y, initialTiles[1].y);
+  assert.equal(nextPage.tiles[0].w, initialTiles[1].w);
+  assert.equal(nextPage.tiles[0].h, initialTiles[1].h);
+  assert.equal(nextPage.tiles[1].x, initialTiles[2].x);
+  assert.equal(nextPage.tiles[1].y, initialTiles[2].y);
+});
+
+test('400% workspace & tile zoom clamping, stepping, and cursor-anchored zoom offset', () => {
+  assert.equal(WORKSPACE_ZOOM_MAX, 4.0);
+  assert.equal(TILE_IMAGE_ZOOM_MAX, 4.0);
+  assert.equal(clampWorkspaceZoom(4.5), 4.0);
+  assert.equal(clampWorkspaceZoom(0.1), WORKSPACE_ZOOM_MIN);
+  assert.equal(clampWorkspaceZoom(3.75), 3.75);
+  assert.equal(clampTileImageZoom(4.2), 4.0);
+  assert.equal(clampTileImageZoom(0.05), TILE_IMAGE_ZOOM_MIN);
+
+  assert.equal(stepWorkspaceZoom(3.8, 0.25), 4.0);
+  assert.equal(stepWorkspaceZoom(4.0, 0.25), 4.0);
+  assert.equal(stepWorkspaceZoom(0.3, -0.1), WORKSPACE_ZOOM_MIN);
+
+  // Verify cursor point (relX, relY) maps to identical sheet coordinate before & after zoom
+  const pan0 = { x: 20, y: -15 };
+  const relX = 140;
+  const relY = -80;
+  const prevZoom = 1.5;
+  const nextZoom = 4.0;
+  const pan1 = computeZoomPanOffset({ panOffset: pan0, prevZoom, nextZoom, relX, relY });
+
+  const sheetCoordBeforeX = (relX - pan0.x) / prevZoom;
+  const sheetCoordAfterX = (relX - pan1.x) / nextZoom;
+  const sheetCoordBeforeY = (relY - pan0.y) / prevZoom;
+  const sheetCoordAfterY = (relY - pan1.y) / nextZoom;
+
+  assert.ok(Math.abs(sheetCoordBeforeX - sheetCoordAfterX) < 1e-6);
+  assert.ok(Math.abs(sheetCoordBeforeY - sheetCoordAfterY) < 1e-6);
+});
+
 
 
 
